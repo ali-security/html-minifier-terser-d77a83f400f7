@@ -262,10 +262,118 @@ function isSrcset(attrName, tag) {
   return attrName === 'srcset' && srcsetTags.has(tag);
 }
 
-async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
+// Named character references that HTML resolves without a semicolon
+const legacyReferenceNames = 'Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt';
+// Ampersands text would read as starting a reference, for `&amp` to precede
+const reLegacyEntities = new RegExp('&((?:' + legacyReferenceNames + ')(?!;)|[0-9a-zA-Z]+;|#[0-9]|#[xX][0-9a-fA-F])', 'g');
+// Ampersands an attribute value would read as starting a reference (which a legacy name
+// followed by `=` or an alphanumeric does not)
+const reAmpReferenceAttr = new RegExp('&(?=(?:' + legacyReferenceNames + ')(?![=0-9a-zA-Z])|[0-9a-zA-Z]+;|#[0-9]|#[xX][0-9a-fA-F])', 'g');
+// References an attribute value resolves
+const reReferenceAttr = new RegExp('&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[0-9a-zA-Z]+;|(?:' + legacyReferenceNames + ')(?![=0-9a-zA-Z]))', 'g');
+const reReference = /&#?[0-9a-z]+;?/gi;
+const reDelimiterChars = /[#$%@[\]{}]/g;
+
+/**
+ * Decode the character references in an attribute value as browsers do: unlike with
+ * `decodeHTMLStrict`, also those without a semicolon, but unlike with `decodeHTML`, not
+ * a legacy name followed by `=` or an alphanumeric
+ * @param {string} value - Attribute value, as written
+ */
+function decodeHTMLAttribute(value) {
+  return value.replace(reReferenceAttr, function (reference) {
+    return reference.charAt(reference.length - 1) === ';' ? decodeHTMLStrict(reference) : decodeHTML(reference);
+  });
+}
+
+/**
+ * Escape the ampersands that browsers would read as starting a character reference
+ * @param {string} value - Attribute value, decoded
+ */
+function escapeReferences(value) {
+  return value && value.indexOf('&') !== -1 ? value.replace(reAmpReferenceAttr, '&amp;') : value;
+}
+
+/**
+ * Escape the characters template delimiters consist of (e.g., `{{`) that a value refers to,
+ * as decoded they could be template code
+ * @param {string} value - Attribute value, minified
+ * @param {string} source - Attribute value, as written
+ */
+function escapeDelimiters(value, source) {
+  const referenced = new Set();
+  (source.match(reReference) || []).forEach(function (reference) {
+    for (const char of decodeHTMLAttribute(reference)) {
+      referenced.add(char);
+    }
+  });
+  return referenced.size ? value.replace(reDelimiterChars, function (char) {
+    return referenced.has(char) ? '&#' + char.charCodeAt(0) + ';' : char;
+  }) : value;
+}
+
+/**
+ * Whether an escaped ampersand runs into a placeholder, for which a template may render the
+ * rest of a character reference (e.g., `&amp;<?= $a ?>`), so that it has to stay escaped
+ * @param {string} value - Attribute value, as written
+ * @param {{markers: string[], toSource: function(string): string}} placeholders - What custom
+ *   fragment and `htmlmin:ignore` placeholders hold, and what puts back what they stand for
+ */
+function holdsOpenReference(value, placeholders) {
+  if (value.indexOf('&') === -1) {
+    return false;
+  }
+  return placeholders.markers.some(function (marker) {
+    if (value.indexOf(marker) === -1) {
+      return false;
+    }
+    const pattern = new RegExp('&(?:amp|#0*38|#x0*26);?#?[0-9a-z]*((?:\\t|<!--)' + marker + '[0-9]+(?:' + marker + '|-->))', 'gi');
+    // Placeholders include the whitespace around what they stand for
+    return Array.from(value.matchAll(pattern)).some(function (match) {
+      return !/^\s/.test(placeholders.toSource(match[1]));
+    });
+  });
+}
+
+// Whether `minifyCSS` or `minifyJS` changes code, which the defaults (also when wrapped for
+// custom fragments) do not
+function minifies(fn) {
+  return fn !== identity && fn !== identityAsync && fn.minifies !== false;
+}
+
+async function minifyStyle(attrValue, options, markers) {
+  // As with event handlers, minify what browsers read
+  const code = options.decodeEntities || attrValue.indexOf('&') === -1 ? attrValue : decodeHTMLAttribute(attrValue);
+  const result = await options.minifyCSS(code, 'inline');
+  // Left alone (e.g., as CSS that fails to minify), the value stays as written
+  if (result === code) {
+    return attrValue;
+  }
+  // With `decodeEntities`, `normalizeAttr` escapes the value
+  if (!result || options.decodeEntities) {
+    return result;
+  }
+  // Decoded template delimiters would be template code (unlike placeholders)
+  const escaped = escapeReferences(result).replace(/<(?=[?%!])/g, function (char, offset, text) {
+    return markers.some(function (marker) {
+      return text.startsWith('<!--' + marker, offset);
+    }) ? char : '&lt;';
+  });
+  return escapeDelimiters(escaped, attrValue);
+}
+
+async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, placeholders) {
   if (isEventAttribute(attrName, options)) {
     attrValue = trimWhitespace(attrValue).replace(/^javascript:\s*/i, '');
-    return options.minifyJS(attrValue, true);
+    if (!minifies(options.minifyJS)) {
+      return options.minifyJS(attrValue, true);
+    }
+    // Browsers decode attribute values before running event-handler JS—
+    // decode first so the minifier gets valid JavaScript
+    const code = options.decodeEntities || attrValue.indexOf('&') === -1 ? attrValue : decodeHTMLAttribute(attrValue);
+    const result = await options.minifyJS(code, true);
+    // With `decodeEntities`, `normalizeAttr` escapes the value
+    return options.decodeEntities ? result : escapeReferences(result);
   } else if (attrName === 'class') {
     attrValue = trimWhitespace(attrValue);
     if (options.sortClassName) {
@@ -285,7 +393,9 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs) {
       if (/;$/.test(attrValue) && !/&#?[0-9a-zA-Z]+;$/.test(attrValue)) {
         attrValue = attrValue.replace(/\s*;$/, ';');
       }
-      attrValue = await options.minifyCSS(attrValue, 'inline');
+      attrValue = minifies(options.minifyCSS)
+        ? await minifyStyle(attrValue, options, placeholders.markers)
+        : await options.minifyCSS(attrValue, 'inline');
     }
     return attrValue;
   } else if (isSrcset(attrName, tag)) {
@@ -376,19 +486,19 @@ function unwrapCSS(text, type) {
   return matches ? matches[1] : text;
 }
 
-async function cleanConditionalComment(comment, options) {
+async function cleanConditionalComment(comment, options, placeholders) {
   return options.processConditionalComments
     ? await replaceAsync(comment, /^(\[if\s[^\]]+]>)([\s\S]*?)(<!\[endif])$/, async function (match, prefix, text, suffix) {
-      return prefix + await minifyHTML(text, options, true) + suffix;
+      return prefix + await minifyHTML(text, options, true, placeholders) + suffix;
     })
     : comment;
 }
 
-async function processScript(text, options, currentAttrs) {
+async function processScript(text, options, currentAttrs, placeholders) {
   for (let i = 0, len = currentAttrs.length; i < len; i++) {
     if (currentAttrs[i].name.toLowerCase() === 'type' &&
       options.processScripts.indexOf(currentAttrs[i].value) > -1) {
-      return await minifyHTML(text, options);
+      return await minifyHTML(text, options, undefined, placeholders);
     }
   }
   return text;
@@ -541,12 +651,31 @@ function canTrimWhitespace(tag) {
   return !/^(?:pre|textarea)$/.test(tag);
 }
 
-async function normalizeAttr(attr, attrs, tag, options) {
+async function normalizeAttr(attr, attrs, tag, options, placeholders) {
   const attrName = options.name(attr.name);
   let attrValue = attr.value;
 
+  // Decoding an escaped ampersand that runs into a placeholder would let what it stands for
+  // complete a character reference—leave such values as written
+  if (attrValue && placeholders.markers.length) {
+    const minifiesDecoded = isEventAttribute(attrName, options)
+      ? minifies(options.minifyJS)
+      : attrName === 'style' && minifies(options.minifyCSS);
+    if ((minifiesDecoded || options.decodeEntities) && holdsOpenReference(attrValue, placeholders)) {
+      if (minifiesDecoded) {
+        return {
+          attr,
+          name: attrName,
+          value: attrValue
+        };
+      }
+      options = Object.create(options);
+      options.decodeEntities = false;
+    }
+  }
+
   if (options.decodeEntities && attrValue) {
-    attrValue = decodeHTMLStrict(attrValue);
+    attrValue = decodeHTMLAttribute(attrValue);
   }
 
   if ((options.removeRedundantAttributes &&
@@ -559,7 +688,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
   }
 
   if (attrValue) {
-    attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs);
+    attrValue = await cleanAttributeValue(tag, attrName, attrValue, options, attrs, placeholders);
   }
 
   if (options.removeEmptyAttributes &&
@@ -568,7 +697,7 @@ async function normalizeAttr(attr, attrs, tag, options) {
   }
 
   if (options.decodeEntities && attrValue) {
-    attrValue = attrValue.replace(/&(#?[0-9a-zA-Z]+;)/g, '&amp;$1');
+    attrValue = escapeReferences(attrValue);
   }
 
   return {
@@ -843,7 +972,7 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
   }
 }
 
-async function minifyHTML(value, options, partialMarkup) {
+async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
   if (options.collapseWhitespace) {
     value = collapseWhitespace(value, options, true, true);
   }
@@ -897,7 +1026,7 @@ async function minifyHTML(value, options, partialMarkup) {
 
         if (options.minifyCSS) {
           options.minifyCSS = (function (fn) {
-            return function (text, type) {
+            return Object.assign(function (text, type) {
               text = text.replace(uidPattern, function (match, prefix, index) {
                 const chunks = ignoredCustomMarkupChunks[+index];
                 return chunks[1] + uidAttr + index + uidAttr + chunks[2];
@@ -920,18 +1049,18 @@ async function minifyHTML(value, options, partialMarkup) {
 
                 return chunk;
               });
-            };
+            }, { minifies: minifies(fn) });
           })(options.minifyCSS);
         }
 
         if (options.minifyJS) {
           options.minifyJS = (function (fn) {
-            return function (text, type) {
+            return Object.assign(function (text, type) {
               return fn(text.replace(uidPattern, function (match, prefix, index) {
                 const chunks = ignoredCustomMarkupChunks[+index];
                 return chunks[1] + uidAttr + index + uidAttr + chunks[2];
               }), type);
-            };
+            }, { minifies: minifies(fn) });
           })(options.minifyJS);
         }
       }
@@ -941,6 +1070,25 @@ async function minifyHTML(value, options, partialMarkup) {
       return '\t' + token + '\t';
     });
   }
+
+  // What custom fragment and `htmlmin:ignore` placeholders hold (also those of the markup this
+  // is part of, e.g., for conditional comments), and what puts back what they stand for
+  const placeholders = {
+    markers: [uidIgnore, uidAttr].filter(Boolean).concat(outerPlaceholders ? outerPlaceholders.markers : []),
+    toSource: function (text) {
+      if (uidPattern) {
+        text = text.replace(uidPattern, function (match, prefix, index) {
+          return ignoredCustomMarkupChunks[+index][0];
+        });
+      }
+      if (uidIgnore) {
+        text = text.replace(new RegExp('<!--' + uidIgnore + '([0-9]+)-->', 'g'), function (match, index) {
+          return ignoredMarkupChunks[+index];
+        });
+      }
+      return outerPlaceholders ? outerPlaceholders.toSource(text) : text;
+    }
+  };
 
   if ((options.sortAttributes && typeof options.sortAttributes !== 'function') ||
     (options.sortClassName && typeof options.sortClassName !== 'function')) {
@@ -1069,7 +1217,7 @@ async function minifyHTML(value, options, partialMarkup) {
 
       const parts = [];
       for (let i = attrs.length, isLast = true; --i >= 0;) {
-        const normalized = await normalizeAttr(attrs[i], attrs, tag, options);
+        const normalized = await normalizeAttr(attrs[i], attrs, tag, options, placeholders);
         if (normalized) {
           parts.unshift(buildAttr(normalized, hasUnarySlash, options, isLast, uidAttr));
           isLast = false;
@@ -1202,7 +1350,7 @@ async function minifyHTML(value, options, partialMarkup) {
         }
       }
       if (options.processScripts && specialContentTags.has(currentTag)) {
-        text = await processScript(text, options, currentAttrs);
+        text = await processScript(text, options, currentAttrs, placeholders);
       }
       if (isExecutableScript(currentTag, currentAttrs)) {
         text = await options.minifyJS(text);
@@ -1229,9 +1377,10 @@ async function minifyHTML(value, options, partialMarkup) {
         // Escape any `&` symbols that start either:
         // 1) a legacy named character reference (i.e. one that doesn't end with `;`)
         // 2) or any other character reference (i.e. one that does end with `;`)
+        // 3) or a numeric character reference (which needs no `;`)
         // Note that `&` can be escaped as `&amp`, without the semi-colon.
         // https://mathiasbynens.be/notes/ambiguous-ampersands
-        text = text.replace(/&((?:Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt)(?!;)|(?:#?[0-9a-zA-Z]+;))/g, '&amp$1').replace(/</g, '&lt;');
+        text = text.replace(reLegacyEntities, '&amp$1').replace(/</g, '&lt;');
       }
       if (uidPattern && options.collapseWhitespace && stackNoTrimWhitespace.length) {
         text = text.replace(uidPattern, function (match, prefix, index) {
@@ -1248,7 +1397,7 @@ async function minifyHTML(value, options, partialMarkup) {
       const prefix = nonStandard ? '<!' : '<!--';
       const suffix = nonStandard ? '>' : '-->';
       if (isConditionalComment(text)) {
-        text = prefix + await cleanConditionalComment(text, options) + suffix;
+        text = prefix + await cleanConditionalComment(text, options, placeholders) + suffix;
       } else if (options.removeComments) {
         if (isIgnoredComment(text, options)) {
           text = '<!--' + text + '-->';

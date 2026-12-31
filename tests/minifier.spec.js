@@ -3423,7 +3423,8 @@ test('decode entity characters', async () => {
   expect(await minify(input, { decodeEntities: false })).toBe(input);
   output = '<div style=\'font: "monospace"\'>foo$</div>';
   expect(await minify(input, { decodeEntities: true })).toBe(output);
-  output = '<div style="font:&quot">foo&dollar;</div>';
+  // CSS is decoded for the minifier to read, regardless of `decodeEntities`
+  output = '<div style=\'font:"monospace"\'>foo&dollar;</div>';
   expect(await minify(input, { minifyCSS: true })).toBe(output);
   expect(await minify(input, { decodeEntities: false, minifyCSS: true })).toBe(output);
   output = '<div style=\'font:"monospace"\'>foo$</div>';
@@ -3442,6 +3443,144 @@ test('decode entity characters', async () => {
   output = '<? &amp; ?>&<pre><? &amp; ?>&</pre>';
   expect(await minify(input, { collapseWhitespace: false, decodeEntities: true })).toBe(output);
   expect(await minify(input, { collapseWhitespace: true, decodeEntities: true })).toBe(output);
+});
+
+test('decoded ampersands in attributes do not form character references with decodeEntities', async () => {
+  const options = { decodeEntities: true };
+
+  // References without a semicolon that browsers resolve in attributes stay escaped
+  expect(await minify('<p title="&amp;copy b">x</p>', options)).toBe('<p title="&amp;copy b">x</p>');
+  expect(await minify('<p title="&amp;amp">x</p>', options)).toBe('<p title="&amp;amp">x</p>');
+  expect(await minify('<p title="&amp;#169 &amp;#xA9">x</p>', options)).toBe('<p title="&amp;#169 &amp;#xA9">x</p>');
+  expect(await minify('<p title="&amp;copy;">x</p>', options)).toBe('<p title="&amp;copy;">x</p>');
+
+  // Ampersands that cannot start a reference in an attribute stay bare
+  expect(await minify('<a href="?a=1&amp;b=2&amp;copy=3&amp;copyright">x</a>', options)).toBe('<a href="?a=1&b=2&copy=3&copyright">x</a>');
+  expect(await minify('<p title="a &amp; b &amp;# &amp;#x">x</p>', options)).toBe('<p title="a & b &# &#x">x</p>');
+
+  // An escaped quote in an event handler stays escaped, so that it cannot end a string
+  const input = '<p onclick="f(\'&amp;#39);alert(1)//\')">x</p>';
+  expect(await minify(input, options)).toBe(input);
+});
+
+test('decoded ampersands in text do not form numeric character references with decodeEntities', async () => {
+  const options = { decodeEntities: true };
+  expect(await minify('<p>&amp;#169 &amp;#xA9 &amp;#169;</p>', options)).toBe('<p>&amp#169 &amp#xA9 &amp#169;</p>');
+  expect(await minify('<p>&amp;# &amp;#x &amp;#xg</p>', options)).toBe('<p>&# &#x &#xg</p>');
+});
+
+test('references without a semicolon in attributes decode as browsers decode them with decodeEntities', async () => {
+  const options = { decodeEntities: true };
+  expect(await minify('<p title="&copy b &#169 c">x</p>', options)).toBe('<p title="\u00a9 b \u00a9 c">x</p>');
+  expect(await minify('<a href="?a&copy=1&copyb">x</a>', options)).toBe('<a href="?a&copy=1&copyb">x</a>');
+});
+
+test('event handler attributes are decoded before minifying JS', async () => {
+  // A reference without a semicolon decodes as browsers decode it
+  expect(await minify('<p onclick="if(a &lt b)c()">x</p>', { minifyJS: true })).toBe('<p onclick="a<b&&c()">x</p>');
+  expect(await minify('<p onclick="if(a &amp;&amp; b)c()">x</p>', { minifyJS: true })).toBe('<p onclick="a&&b&&c()">x</p>');
+
+  // Decoded ampersands do not form character references
+  const input = '<p onclick="x(&quot;&amp;copy b&quot;)">x</p>';
+  expect(await minify(input, { minifyJS: true })).toBe('<p onclick=\'x("&amp;copy b")\'>x</p>');
+});
+
+test('ampersands that CSS and JavaScript escapes stand for do not form character references in attributes', async () => {
+  // Like CSS minifiers that unescape what CSS escapes and prefer double quotes
+  const minifyCSS = async function (css) {
+    return css.replace(/\/\*.*?\*\//g, '').replace(/\\26 /g, '&').replace(/'/g, '"').replace(/([:;]) /g, '$1');
+  };
+  for (const [input, output, options] of [
+    ['<a onclick="f(\'\\u0026#34;);g()//\')">x</a>', '<a onclick=\'f("&amp;#34;);g()//")\'>x</a>', { minifyJS: true }],
+    ['<a onclick="f(\'\\x26quot\\x3B);g()//\')">x</a>', '<a onclick=\'f("&amp;quot;);g()//")\'>x</a>', { minifyJS: true }],
+    ['<a onclick="f(\'\\u0026#34;);g()//\')">x</a>', '<a onclick=\'f("&amp;#34;);g()//")\'>x</a>', { minifyJS: true, decodeEntities: true }],
+    ['<a onclick="f(\'\\u0026#34);g()//\')">x</a>', '<a onclick=\'f("&amp;#34);g()//")\'>x</a>', { minifyJS: true, decodeEntities: true }],
+    ['<a onclick="f(\'a \\u0026 b\')">x</a>', '<a onclick=\'f("a & b")\'>x</a>', { minifyJS: true }],
+    ['<a onclick="f(\'\\u0026#34;\')">x</a>', '<a onclick="f(\'&amp;#34;\')">x</a>', { minifyJS: text => text.replace('\\u0026', '&') }],
+    ['<a onclick="f(&quot;&amp;amp;&quot;)">x</a>', '<a onclick="f(&quot;&amp;amp;&quot;)">x</a>', {}],
+    ['<p style="--a:\'\\26 #34;;color:red;\'">x</p>', '<p style=\'--a:"&amp;#34;;color:red;"\'>x</p>', { minifyCSS }],
+    ['<p style="--a:\'\\26 #34;;color:red;\'">x</p>', '<p style=\'--a:"&amp;#34;;color:red;"\'>x</p>', { minifyCSS, decodeEntities: true }],
+    ['<p style="background: url(a?b&amp;c)">x</p>', '<p style="background:url(a?b&c)">x</p>', { minifyCSS: true }],
+    ['<p style="--b: \'&amp;amp;\'; --a: \'\\26 #34;;color:red;\'">x</p>', '<p style=\'--b:"&amp;amp;";--a:"&amp;#34;;color:red;"\'>x</p>', { minifyCSS }],
+    ['<p style="--a:&/**/quot;color: red">x</p>', '<p style="--a:&amp;quot;color:red">x</p>', { minifyCSS }],
+    ['<p style="--a: &quot;&amp;amp;&quot;">x</p>', '<p style="--a: &quot;&amp;amp;&quot;">x</p>', {}],
+    // What the minifier leaves alone stays as written
+    ['<p style="--a: &quot;&amp;amp;&quot;">x</p>', '<p style="--a: &quot;&amp;amp;&quot;">x</p>', { minifyCSS: async css => css }],
+    ['<p style="font-family: &quot;Open Sans&quot;">x</p>', '<p style="font-family: &quot;Open Sans&quot;">x</p>', { minifyCSS: async css => css }]
+  ]) {
+    expect(await minify(input, options)).toBe(output);
+  }
+});
+
+test('escaped ampersands stay escaped where a custom fragment may complete a character reference', async () => {
+  const all = { decodeEntities: true, minifyCSS: true, minifyJS: true };
+  for (const amp of ['&amp;', '&amp', '&#38;', '&#038;', '&#x26;']) {
+    for (const input of [
+      `<p style="--a: '${amp}<?= $a ?>'">x</p>`,
+      `<p style="--a: '${amp}copy<?= $a ?>'">x</p>`,
+      `<p style="--a: '${amp}#<%= a %>39;'">x</p>`,
+      `<p onclick="f( '${amp}<?= $a ?>' )">x</p>`
+    ]) {
+      expect(await minify(input, { minifyCSS: true, minifyJS: true })).toBe(input);
+      expect(await minify(input, all)).toBe(input);
+    }
+    const title = `<p title="${amp}<?= $a ?>">x</p>`;
+    expect(await minify(title, all)).toBe(title);
+  }
+
+  // The same goes for ignored blocks
+  const ignore = '<!-- htmlmin:ignore -->';
+  for (const [input, output] of [[`&amp;${ignore}lt;${ignore}`, '&amp;lt;'], [`&amp;l${ignore}t${ignore};`, '&amp;lt;'], [`&#38;#${ignore}60;${ignore}`, '&#38;#60;']]) {
+    for (const decodeEntities of [false, true]) {
+      const options = { decodeEntities, minifyCSS: css => css.replace(': ', ':'), minifyJS: js => js.replace('( ', '(') };
+      expect(await minify(`<p style="--a: '${input}'">x</p>`, options)).toBe(`<p style="--a: '${output}'">x</p>`);
+      expect(await minify(`<p onclick="f( '${input}')">x</p>`, options)).toBe(`<p onclick="f( '${output}')">x</p>`);
+      expect(await minify(`<p title="${input}">x</p>`, options)).toBe(`<p title="${output}">x</p>`);
+    }
+  }
+
+  // And for conditional comments
+  const comment = '<!--[if IE]><p onclick="f( \'&amp;<?= $a ?>\' )">x</p><![endif]-->';
+  expect(await minify(comment, { processConditionalComments: true, minifyJS: true })).toBe(comment);
+
+  // References that templates write themselves stay, too; whitespace rules a reference out
+  expect(await minify('<p title="&lt;&#x<?= $a ?>;">x</p>', all)).toBe('<p title="<&#x<?= $a ?>;">x</p>');
+  expect(await minify('<p title="a &amp; <?= $a ?>">x</p>', all)).toBe('<p title="a & <?= $a ?>">x</p>');
+
+  // Everything else still applies
+  const link = '<a href="https://example.com/?a&amp;<?= $a ?>">x</a>';
+  const minifyURLs = url => url.replace('https://example.com', '');
+  for (const decodeEntities of [false, true]) {
+    expect(await minify(link, { decodeEntities, minifyURLs })).toBe('<a href="/?a&amp;<?= $a ?>">x</a>');
+  }
+});
+
+test('escaped template delimiters in style attributes stay escaped', async () => {
+  // Like CSS minifiers that unescape what CSS escapes and prefer double quotes
+  const minifyCSS = async function (css) {
+    return css.replace(/\\3c/g, '<').replace(/'/g, '"').replace(/([:;]) /g, '$1');
+  };
+  for (const [input, output] of [
+    ['\'&lt;?= 1 ?&gt;\'; color: red', '"&lt;?= 1 ?>";color:red'],
+    ['\'&lt;%= 1 %&gt;\'; color: red', '"&lt;%= 1 %>";color:red'],
+    ['\'&lt;!-- htmlmin:ignore --&gt;\'; color: red', '"&lt;!-- htmlmin:ignore -->";color:red'],
+    ['\'\\3c?= 1 ?&gt;\'; color: red', '"&lt;?= 1 ?>";color:red']
+  ]) {
+    expect(await minify(`<p style="--a: ${input}">x</p>`, { minifyCSS })).toBe(`<p style='--a:${output}'>x</p>`);
+  }
+
+  // Delimiters that `ignoreCustomFragments` may name
+  for (const [open, close] of [['&#123;&#123;', '&#125;&#125;'], ['&lbrace;&percnt;', '&percnt;&rbrace;'], ['&#x5b;&#x5b', '&#93;&#93;'], ['&lt;&#35;', '&#35;&gt;']]) {
+    const output = await minify(`<p style="--a: '${open} a ${close}'; width: 1%">x</p>`, { minifyCSS: css => css.replace(/: /g, ':') });
+    expect(output).not.toMatch(/\{\{|\{%|\[\[|<#/);
+    expect(output).toMatch(/--a:'/);
+  }
+  expect(await minify('<p style="--a: \'&#123;&#123;a&#125;&#125;\'; color: #fff">x</p>', { minifyCSS })).toBe('<p style=\'--a:"&#123;&#123;a&#125;&#125;";color:#fff\'>x</p>');
+
+  // Blocks that are ignored are put back
+  const block = '<!-- htmlmin:ignore -->b<!-- htmlmin:ignore -->';
+  expect(await minify(`<p style="--a: 'a${block}c &lt;!-- htmlmin:ignore --&gt;'">x</p>`, { minifyCSS })).toBe('<p style=\'--a:"abc &lt;!-- htmlmin:ignore -->"\'>x</p>');
+  expect(await minify(`<p style="--a: 'a${block}c'">x</p>`, { minifyCSS: css => css.replace(': ', ':') })).toBe('<p style="--a:\'abc\'">x</p>');
 });
 
 test('tests from PHPTAL', async () => {
