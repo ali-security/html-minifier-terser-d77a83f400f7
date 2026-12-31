@@ -286,7 +286,6 @@ const reAmpReferenceAttr = new RegExp('&(?=(?:' + legacyReferenceNames + ')(?![=
 // References an attribute value resolves
 const reReferenceAttr = new RegExp('&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[0-9a-zA-Z]+;|(?:' + legacyReferenceNames + ')(?![=0-9a-zA-Z]))', 'g');
 const reReference = /&#?[0-9a-z]+;?/gi;
-const reDelimiterChars = /[#$%@[\]{}]/g;
 
 /**
  * Decode the character references in an attribute value as browsers do: unlike with
@@ -308,22 +307,542 @@ function escapeReferences(value) {
   return value && value.indexOf('&') !== -1 ? value.replace(reAmpReferenceAttr, '&amp;') : value;
 }
 
+// Template delimiter detection, so that escaped delimiters don't turn into template code:
+// Decoding character references as well as CSS and JavaScript escapes, folding strings, and
+// removing what separates characters can all write delimiters the source doesn't have, as when
+// `\x7b\x7b` becomes `{{`. Where that would happen, the source stays as written: Escaping the
+// output instead could break actual template code next to it.
+
+// What common template engines and server-side includes use, whether or not `ignoreCustomFragments`
+// names it; opening delimiters decide, as closing ones have no meaning without them
+const delimiterPairs = [
+  ['<%', '%>'],
+  ['<?', '?>'],
+  ['<#', '>'],
+  ['<@', '>'],
+  ['<!--#', '-->'],
+  ['<!-- htmlmin:ignore -->', '<!-- htmlmin:ignore -->'],
+  ['{{', '}}'],
+  ['{%', '%}'],
+  ['{#', '#}'],
+  ['{!', '!}'],
+  ['{$', '}'],
+  ['${', '}'],
+  ['#{', '}'],
+  ['@{', '}'],
+  ['*{', '}'],
+  ['[[', ']]'],
+  ['[(', ')]'],
+  ['[%', '%]'],
+  ['[#', ']']
+];
+
+const reLt = /</g;
+const reSpace = /\s+/g;
+// Comments after an escape, which minifying removes
+const reEscapeComments = /(\\(?:[\da-f]{1,6}\s?|[^]))(?:\/\*[^]*?(?:\*\/|$))+/gi;
+const reRegExpSpecial = /[\\^$.*+?()[\]{}|]/g;
+// Patterns starting with an opening delimiter from above (like the default for PHP);
+// digits after `{` would make for a quantifier
+const rePatternCovered = /^(?:<(?:\\?[%#@]|\\\?)|\\?\{(?:\\?[{%#!]|\\\$)|(?:\\?[#@]|\\[$*])\\?\{|\\\[(?:\\?[%#]|\\[[(]))(?![?*{\d])/;
+// A custom fragment written as its opening delimiter, anything (lazily), and its closing delimiter
+const reFragmentDelimited = /^((?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\[^0-9A-Za-z]|[^\\[\]()|*+?.^$])+)(?:\[\\s\\S\]|\[\\S\\s\]|\[\\d\\D\]|\[\\w\\W\]|\[\^\]|\.)\*\?((?:\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}|\\[^0-9A-Za-z]|[^\\[\]()|*+?.^$])+)$/;
+const reRegExpEscape = /\\(?:x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|([^0-9A-Za-z]))/g;
+const reQuantifier = /(?:^|[^\\])\{[0-9]/;
+
+// Character references, and characters numeric references don't stand for (`&#128;` is `€`)
+const reUnescapableStart = /&#?\w+;?|[\x80-\x9f]/;
+
+// How long matches of custom fragments without literal delimiters can be can't be known,
+// while looking at all text before would take quadratic time, so text following
+// more than this is always escaped
+const reachPatterns = 200;
+
 /**
- * Escape the characters template delimiters consist of (e.g., `{{`) that a value refers to,
- * as decoded they could be template code
- * @param {string} value - Attribute value, minified
- * @param {string} source - Attribute value, as written
+ * The literal delimiters of a custom fragment written as `open[\s\S]*?close`
+ * @param {RegExp} pattern
+ * @returns {{open: string, close: string} | null}
  */
-function escapeDelimiters(value, source) {
-  const referenced = new Set();
-  (source.match(reReference) || []).forEach(function (reference) {
-    for (const char of decodeHTMLAttribute(reference)) {
-      referenced.add(char);
+function toFragment(pattern) {
+  const match = reFragmentDelimited.exec(pattern.source);
+  if (!match || reQuantifier.test(match[1]) || reQuantifier.test(match[2])) {
+    return null;
+  }
+  const unescape = function (part) {
+    return part.replace(reRegExpEscape, function (escape, hex, unicode, char) {
+      return char === undefined ? String.fromCharCode(parseInt(hex || unicode, 16)) : char;
+    });
+  };
+  return { open: unescape(match[1]), close: unescape(match[2]) };
+}
+
+// Whether a pattern's source has an alternative outside of groups and classes
+function hasTopLevelAlternation(source) {
+  let depth = 0;
+  let inClass = false;
+  for (let i = 0; i < source.length; i++) {
+    const char = source.charAt(i);
+    if (char === '\\') {
+      i++;
+    } else if (inClass) {
+      inClass = char !== ']';
+    } else if (char === '[') {
+      inClass = true;
+    } else if (char === '(') {
+      depth++;
+    } else if (char === ')') {
+      depth--;
+    } else if (char === '|' && !depth) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Opening and closing delimiters; `opener` finds an opening one, `reach` is how much of the text
+ * before other text may form one with it, and `patterns` holds custom fragments without literal
+ * delimiters (which `matcher` matches)
+ * @param {RegExp[]} [patterns] - `ignoreCustomFragments`
+ */
+function createDelimiters(patterns) {
+  const pairs = delimiterPairs.slice();
+  const others = [];
+  (patterns || []).forEach(function (pattern) {
+    if (!pattern || typeof pattern.source !== 'string') {
+      return;
+    }
+    const fragment = toFragment(pattern);
+    if (fragment) {
+      if (!pairs.some(function (pair) {
+        return pair[0] === fragment.open && pair[1] === fragment.close;
+      })) {
+        pairs.push([fragment.open, fragment.close]);
+      }
+    } else if (!rePatternCovered.test(pattern.source) || hasTopLevelAlternation(pattern.source)) {
+      others.push(pattern.source);
     }
   });
-  return referenced.size ? value.replace(reDelimiterChars, function (char) {
-    return referenced.has(char) ? '&#' + char.charCodeAt(0) + ';' : char;
-  }) : value;
+  return {
+    pairs,
+    opener: new RegExp(pairs.map(function (pair) {
+      return pair[0].replace(reRegExpSpecial, '\\$&');
+    }).join('|')),
+    reach: Math.max.apply(Math, [others.length ? reachPatterns : 0].concat(pairs.map(function (pair) {
+      return pair[0].length - 1;
+    }))),
+    patterns: others,
+    matcher: others.length ? new RegExp(others.map(function (source) {
+      return '(?:' + source + ')';
+    }).join('|'), 'g') : null
+  };
+}
+
+// Count occurrences, overlapping ones included
+function countOf(text, part) {
+  let count = 0;
+  for (let index = text.indexOf(part); index !== -1; index = text.indexOf(part, index + 1)) {
+    count++;
+  }
+  return count;
+}
+
+function increment(counts, key) {
+  counts.set(key, (counts.get(key) || 0) + 1);
+}
+
+// Whether anything is there more often than before
+function holdsMore(before, after) {
+  for (const [key, count] of after) {
+    if (count > (before.get(key) || 0)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * @returns {Map<string, number>} What custom fragments without literal delimiters match, and how often
+ */
+function matchPatterns(text, delimiters, decode, counts) {
+  counts = counts || new Map();
+  if (delimiters.matcher) {
+    text.replace(delimiters.matcher, function (match) {
+      // A pattern may match nothing, which counts as nothing
+      if (match) {
+        increment(counts, (decode || identity)(match.trim()));
+      }
+      return match;
+    });
+  }
+  return counts;
+}
+
+/**
+ * Whether text has template delimiters its source doesn't have, where all that may have happened
+ * to it is that references were decoded and characters removed
+ * @param {string} source
+ * @param {string} output
+ * @returns {boolean}
+ */
+function formsDelimiters(source, output, delimiters) {
+  if (source === output) {
+    return false;
+  }
+  if (delimiters.opener.test(output) && delimiters.pairs.some(function (pair) {
+    return countOf(output, pair[0]) > countOf(source, pair[0]);
+  })) {
+    return true;
+  }
+  const matches = matchPatterns(output, delimiters);
+  return matches.size > 0 && holdsMore(matchPatterns(source, delimiters), matches);
+}
+
+/**
+ * Whether text has template code its source doesn't have, where delimiters may also be gone, so
+ * that counting them wouldn't tell
+ */
+function formsTemplateCode(source, output, delimiters) {
+  if (source === output) {
+    return false;
+  }
+  const code = findTemplateCode([output], delimiters);
+  return code.size > 0 && holdsMore(findTemplateCode([source], delimiters), code);
+}
+
+// As `formsDelimiters`, for text that has every `<` escaped when written
+function formsDelimitersEscaped(source, output, delimiters) {
+  return formsDelimiters(source.replace(reLt, '&lt;'), output.replace(reLt, '&lt;'), delimiters);
+}
+
+/**
+ * Escape template delimiters in a value or text where all of them must come from escaped text,
+ * or leave them where all of them must come from template code
+ * @param {string} source
+ * @param {string} output - With `&` and `<` escaped as needed
+ * @param {function(string): string} decode
+ * @returns {string | null} `null` if there's no telling, or escaping isn't possible
+ */
+function escapeDelimiters(source, output, delimiters, decode) {
+  const holds = function (text) {
+    return delimiters.opener.test(text) || matchPatterns(text, delimiters).size > 0;
+  };
+  if (!holds(output)) {
+    return output;
+  }
+  if (holds(source)) {
+    if (formsDelimiters(source, output, delimiters)) {
+      return null;
+    }
+    const live = findTemplateCode([source], delimiters, decode);
+    const all = findTemplateCode([decode(source)], delimiters);
+    const code = findTemplateCode([output], delimiters, decode);
+    return Array.from(code.keys()).every(function (key) {
+      return (live.get(key) || 0) >= Math.max(1, all.get(key) || 0);
+    }) ? output : null;
+  }
+  const escape = function (char) {
+    return char === '<' ? '&lt;' : '&#' + char.codePointAt(0) + ';';
+  };
+  let escaped = output.replace(new RegExp('(?=' + delimiters.opener.source + ')[^&]', 'gu'), escape);
+  if (delimiters.matcher) {
+    escaped = escaped.replace(delimiters.matcher, function (match) {
+      return match.replace(/[^\s&]/u, escape);
+    });
+  }
+  // Escaping can break character references, or have no reference to use
+  return holds(escaped) || decode(escaped) !== decode(output) ? null : escaped;
+}
+
+/**
+ * Escape the start of text that would form a template delimiter with the text it now follows,
+ * or might, where that's too long to tell
+ * @param {string} before - As much of it as `reach` tells, and one more character if there is any
+ * @param {string} text
+ * @param {RegExp} unescapable - What starts text and can't be escaped
+ * @returns {string}
+ */
+function escapeJunction(before, text, delimiters, unescapable) {
+  const forms = function (after) {
+    const joined = before + after.slice(0, delimiters.reach);
+    return delimiters.pairs.some(function (pair) {
+      const start = joined.lastIndexOf(pair[0], before.length - 1);
+      return start !== -1 && start + pair[0].length > before.length;
+    }) || (delimiters.patterns.length > 0 &&
+      holdsMore(matchPatterns(after, delimiters, identity, matchPatterns(before, delimiters)), matchPatterns(before + after, delimiters)));
+  };
+  if (!(delimiters.patterns.length && before.length > delimiters.reach) && !forms(text)) {
+    return text;
+  }
+  const match = unescapable.exec(text);
+  const start = match ? match[0].length : 0;
+  const code = text.codePointAt(start);
+  const escaped = code === undefined ? text : text.slice(0, start) + '&#' + code + ';' + text.slice(start + (code > 0xFFFF ? 2 : 1));
+  // Delimiters may end in what can't be escaped, or hold references themselves, so something has
+  // to separate them
+  return forms(escaped) || formsDelimiters(text, escaped, delimiters) ? '<!---->' + text : escaped;
+}
+
+/**
+ * Decode an attribute value except for what may be part of template delimiters
+ * @param {string} value - Attribute value, as written
+ */
+function decodeAroundDelimiters(value, delimiters) {
+  // Custom fragments without literal delimiters don't tell what they consist of
+  if (delimiters.patterns.length) {
+    return value;
+  }
+  const uid = uniqueId(value);
+  const references = [];
+  // The placeholders start and end so that they don't affect how references next to them are read
+  const masked = value.replace(reReference, function (reference) {
+    const char = decodeHTMLAttribute(reference);
+    return delimiters.pairs.some(function (pair) {
+      return pair[0].indexOf(char) !== -1;
+    }) ? '<' + uid + (references.push(reference) - 1) + '>' : reference;
+  });
+  return escapeReferences(decodeHTMLAttribute(masked)).replace(/\r/g, '&#13;')
+    .replace(new RegExp('<' + uid + '([0-9]+)>', 'g'), function (match, index) {
+      return references[+index];
+    });
+}
+
+// Minifiers change how code in literals is escaped, so it's compared with its escapes decoded
+function decodeEscapesCSS(text) {
+  return text.indexOf('\\') === -1 ? text : text.replace(/\\(?:([0-9a-f]{1,6})\s?|(\n)|([^]))/gi, function (match, code, lineBreak, char) {
+    return code ? toCharacter(parseInt(code, 16)) : lineBreak ? '' : char;
+  });
+}
+
+const escapesJS = { 0: '\0', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v', '\n': '' };
+
+function decodeEscapesJS(text) {
+  return text.indexOf('\\') === -1 ? text : text.replace(/\\(?:x([0-9a-f]{2})|u([0-9a-f]{4})|u\{([0-9a-f]+)\}|([^]))/gi, function (match, hex, unicode, codePoint, char) {
+    if (char === undefined) {
+      return toCharacter(parseInt(hex || unicode || codePoint, 16));
+    }
+    return Object.prototype.hasOwnProperty.call(escapesJS, char) ? escapesJS[char] : char;
+  });
+}
+
+function toCharacter(code) {
+  // Out of range, a code point is the replacement character
+  return String.fromCodePoint(code <= 0x10FFFF ? code : 0xFFFD);
+}
+
+/**
+ * What template engines would read as template code in literals, each piece up to its closing
+ * delimiter, or the end of the literal, and how often
+ * @param {string[]} literals
+ * @param {function(string): string} [decode]
+ * @returns {Map<string, number>}
+ */
+function findTemplateCode(literals, delimiters, decode) {
+  decode = decode || identity;
+  const found = new Map();
+  literals.forEach(function (literal) {
+    matchPatterns(literal, delimiters, decode, found);
+    if (!delimiters.opener.test(literal)) {
+      return;
+    }
+    delimiters.pairs.forEach(function (pair) {
+      const open = pair[0];
+      const close = pair[1];
+      let start = literal.indexOf(open);
+      while (start !== -1) {
+        const closeStart = literal.indexOf(close, start + open.length);
+        const end = closeStart === -1 ? literal.length : closeStart + close.length;
+        increment(found, decode(literal.slice(start, end)));
+        start = literal.indexOf(open, end);
+      }
+    });
+  });
+  return found;
+}
+
+/**
+ * Whether escaped template code is gone where the same code is live, so that it may be
+ * what was escaped: Counting live code alone doesn't tell when the minifier also removed some
+ * @param {string[]} before
+ * @param {string[]} after
+ * @param {function(string): string} decode
+ * @param {function(string[], function(string): string=): Map<string, number>} find
+ * @param {boolean} [joins] - Whether to also take what's spread across texts as escaped
+ */
+function revealsEscaped(before, after, decode, find, joins) {
+  const live = find(after, decode);
+  if (!live.size) {
+    return false;
+  }
+  const liveBefore = find(before, decode);
+  const findAll = function (texts) {
+    const decoded = texts.map(decode);
+    return find(joins ? [decoded.join('')] : decoded);
+  };
+  const all = findAll(after);
+  const allBefore = findAll(before);
+  for (const [key, count] of live) {
+    const escapedBefore = (allBefore.get(key) || 0) - (liveBefore.get(key) || 0);
+    if (escapedBefore > Math.max(0, (all.get(key) || 0) - count)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Whether CSS has template delimiters its source doesn't have outside of strings, as in custom
+ * properties, where they're only counted, as whitespace in template code may change
+ */
+function formsDelimitersInNames(source, output, delimiters) {
+  // `<` before other characters is nothing CSS uses
+  if (delimiters.pairs.some(function (pair) {
+    return pair[0].charAt(0) === '<' && countOf(output, pair[0]) > countOf(source, pair[0]);
+  })) {
+    return true;
+  }
+  // Comments may have separated others, while whitespace doesn't count, as in `.a\{ {`
+  if (source.indexOf('/*') !== -1) {
+    // Ordinary CSS holds `*{`, and `{#` without its closing delimiter (`@media print{#a{`)
+    const others = Object.assign({}, delimiters, {
+      pairs: delimiters.pairs.filter(function (pair) {
+        return pair[0] !== '*{' && (pair[0] !== '{#' || output.indexOf('#}') !== -1);
+      })
+    });
+    if (formsDelimiters(source, output, others) &&
+      formsDelimiters(source.replace(reSpace, ''), output.replace(reSpace, ''), others)) {
+      return true;
+    }
+  }
+  if (source.indexOf('\\') === -1) {
+    return false;
+  }
+  return revealsEscaped([source], [output], function (css) {
+    return decodeEscapesCSS(css.replace(reEscapeComments, '$1'));
+  }, function (texts) {
+    const css = texts[0] || '';
+    const counts = matchPatterns(css, delimiters, function () {
+      return '';
+    });
+    delimiters.pairs.forEach(function (pair) {
+      const count = countOf(css, pair[0]);
+      if (count) {
+        counts.set(pair[0], count);
+      }
+    });
+    return counts;
+  });
+}
+
+/**
+ * What strings, regular expressions, and the text of template literals in CSS or JavaScript hold,
+ * as written
+ * @param {string} code
+ * @param {boolean} isJS
+ * @returns {string[]}
+ */
+function findLiterals(code, isJS) {
+  const literals = [];
+  findCodeSpans(code, isJS).forEach(function (span) {
+    if (span.context === 'comment') {
+      return;
+    }
+    if (span.context === '`') {
+      // Expressions are code, which may hold literals of its own
+      let start = span.start + 1;
+      for (let pos = start; pos < span.end; pos++) {
+        const char = code.charAt(pos);
+        if (char === '\\') {
+          pos++;
+        } else if (char === '`') {
+          break;
+        } else if (char === '$' && code.charAt(pos + 1) === '{') {
+          literals.push(code.slice(start, pos));
+          const end = skipTemplateExpression(code, pos + 2);
+          Array.prototype.push.apply(literals, findLiterals(code.slice(pos + 2, end - 1), true));
+          start = end;
+          pos = end - 1;
+        }
+      }
+      literals.push(code.slice(start, Math.max(start, code.charAt(span.end - 1) === '`' ? span.end - 1 : span.end)));
+    } else if (span.context === '/') {
+      literals.push(code.slice(span.start, span.end));
+    } else {
+      literals.push(code.slice(span.start + 1, code.charAt(span.end - 1) === span.context ? span.end - 1 : span.end));
+    }
+  });
+  return literals;
+}
+
+/**
+ * Have a code minifier return its input where the output would hold template code in strings,
+ * regular expressions, and the like that the input doesn't; anywhere else, code may well hold
+ * the same characters (`[[1,2]]`, `class{#a}`), but nothing escaped
+ * @param {Function} minify - `minifyCSS` or `minifyJS`
+ * @param {boolean} isJS
+ * @param {object} options - For `delimiters` and `log`
+ */
+function guardCodeMinifier(minify, isJS, options) {
+  const delimiters = options.delimiters;
+  const decode = isJS ? decodeEscapesJS : decodeEscapesCSS;
+  const find = function (literals, decoder) {
+    return findTemplateCode(literals, delimiters, decoder);
+  };
+  const findCode = function (literals) {
+    return find(literals, decode);
+  };
+  const check = function (source, output) {
+    if (typeof source !== 'string' || typeof output !== 'string' || output === source ||
+      (!delimiters.opener.test(output) && !delimiters.patterns.length)) {
+      return output;
+    }
+    const literals = findLiterals(output, isJS);
+    if (isJS && !findCode(literals).size) {
+      return output;
+    }
+    const literalsSource = findLiterals(source, isJS);
+    if (!holdsMore(findCode(literalsSource), findCode(literals)) &&
+      !revealsEscaped(literalsSource, literals, decode, find) &&
+      !(isJS ? revealsEscaped(literalsSource, literals, decode, find, true) : formsDelimitersInNames(source, output, delimiters))) {
+      return output;
+    }
+    options.log('Keeping CSS or JavaScript as written, as minifying would turn escaped text into template code');
+    return source;
+  };
+  return Object.assign(function (source) {
+    const result = minify.apply(this, arguments);
+    return result && typeof result.then === 'function'
+      ? result.then(function (output) {
+        return check(source, output);
+      })
+      : check(source, result);
+  }, { minifies: true });
+}
+
+/**
+ * Whether a value is minified as browsers read it, with its character references decoded
+ * @param {string} attrName
+ * @param {object} options
+ */
+function minifiesDecodedValue(attrName, options) {
+  return isEventAttribute(attrName, options)
+    ? minifies(options.minifyJS)
+    : attrName === 'style' && minifies(options.minifyCSS);
+}
+
+/**
+ * Keep decoding a value from writing template delimiters: escape them where all of them come
+ * from references, or keep what could form them as written
+ * @param {string} source - Attribute value, as written
+ * @param {string} value - Attribute value, normalized
+ */
+function keepDelimitersEscaped(source, value, attrName, options) {
+  const escaped = escapeDelimiters(source, value, options.delimiters, decodeHTMLAttribute);
+  if (escaped !== null) {
+    return escaped;
+  }
+  // Code is kept as written, as decoded, it is what the minifier read
+  return minifiesDecodedValue(attrName, options) ? source : decodeAroundDelimiters(source, options.delimiters);
 }
 
 /**
@@ -642,7 +1161,7 @@ function keepFragmentOrigins(minifyURLs, pattern, options) {
   }, { relateUrlOptions });
 }
 
-async function minifyStyle(attrValue, options, markers) {
+async function minifyStyle(attrValue, options) {
   // As with event handlers, minify what browsers read
   const code = options.decodeEntities || attrValue.indexOf('&') === -1 ? attrValue : decodeHTMLAttribute(attrValue);
   const result = await options.minifyCSS(code, 'inline');
@@ -650,17 +1169,9 @@ async function minifyStyle(attrValue, options, markers) {
   if (result === code) {
     return attrValue;
   }
-  // With `decodeEntities`, `normalizeAttr` escapes the value
-  if (!result || options.decodeEntities) {
-    return result;
-  }
-  // Decoded template delimiters would be template code (unlike placeholders)
-  const escaped = escapeReferences(result).replace(/<(?=[?%!])/g, function (char, offset, text) {
-    return markers.some(function (marker) {
-      return text.startsWith('<!--' + marker, offset);
-    }) ? char : '&lt;';
-  });
-  return escapeDelimiters(escaped, attrValue);
+  // With `decodeEntities`, `normalizeAttr` escapes the value (and, either way, the template
+  // delimiters decoding writes)
+  return options.decodeEntities ? result : escapeReferences(result);
 }
 
 async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, placeholders) {
@@ -695,7 +1206,7 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, pla
         attrValue = attrValue.replace(/\s*;$/, ';');
       }
       attrValue = minifies(options.minifyCSS)
-        ? await minifyStyle(attrValue, options, placeholders.markers)
+        ? await minifyStyle(attrValue, options)
         : await options.minifyCSS(attrValue, 'inline');
     }
     return attrValue;
@@ -719,16 +1230,19 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, pla
       return (startsWithComma ? url : minified) + descriptor;
     }).join(', ');
   } else if (isMetaViewport(tag, attrs) && attrName === 'content') {
-    attrValue = attrValue.replace(/\s+/g, '').replace(/[0-9]+\.[0-9]+/g, function (numString) {
+    const collapsed = attrValue.replace(/\s+/g, '').replace(/[0-9]+\.[0-9]+/g, function (numString) {
       // "0.90000" -> "0.9"
       // "1.0" -> "1"
       // "1.0001" -> "1.0001" (unchanged)
       return (+numString).toString();
     });
+    // Whitespace may separate what would be template delimiters
+    attrValue = formsDelimiters(attrValue, collapsed, options.delimiters) ? attrValue : collapsed;
   } else if (isContentSecurityPolicy(tag, attrs) && attrName.toLowerCase() === 'content') {
     return collapseWhitespaceAll(attrValue);
   } else if (options.customAttrCollapse && options.customAttrCollapse.test(attrName)) {
-    attrValue = trimWhitespace(attrValue.replace(/ ?[\n\r]+ ?/g, '').replace(/\s{2,}/g, options.conservativeCollapse ? ' ' : ''));
+    const collapsed = trimWhitespace(attrValue.replace(/ ?[\n\r]+ ?/g, '').replace(/\s{2,}/g, options.conservativeCollapse ? ' ' : ''));
+    attrValue = formsDelimiters(attrValue, collapsed, options.delimiters) ? attrValue : collapsed;
   } else if (tag === 'script' && attrName === 'type') {
     attrValue = trimWhitespace(attrValue.replace(/\s*;\s*/g, ';'));
   } else if (isMediaQuery(tag, attrs, attrName)) {
@@ -995,9 +1509,7 @@ async function normalizeAttr(attr, attrs, tag, options, placeholders) {
   // Decoding an escaped ampersand that runs into a placeholder would let what it stands for
   // complete a character reference—leave such values as written
   if (attrValue && placeholders.markers.length) {
-    const minifiesDecoded = isEventAttribute(attrName, options)
-      ? minifies(options.minifyJS)
-      : attrName === 'style' && minifies(options.minifyCSS);
+    const minifiesDecoded = minifiesDecodedValue(attrName, options);
     if ((minifiesDecoded || options.decodeEntities) && holdsOpenReference(attrValue, placeholders)) {
       if (minifiesDecoded) {
         return {
@@ -1010,6 +1522,12 @@ async function normalizeAttr(attr, attrs, tag, options, placeholders) {
       options.decodeEntities = false;
     }
   }
+
+  // Whether decoding the value, to write it or for the minifier to read it, writes template
+  // delimiters it doesn't have as written, which then are kept from becoming template code
+  const decodesDelimiters = Boolean(attrValue) && attrValue.indexOf('&') !== -1 &&
+    (options.decodeEntities || minifiesDecodedValue(attrName, options)) &&
+    formsDelimiters(attrValue, decodeHTMLAttribute(attrValue), options.delimiters);
 
   if (options.decodeEntities && attrValue) {
     attrValue = decodeHTMLAttribute(attrValue);
@@ -1035,6 +1553,10 @@ async function normalizeAttr(attr, attrs, tag, options, placeholders) {
 
   if (options.decodeEntities && attrValue) {
     attrValue = escapeReferences(attrValue);
+  }
+
+  if (decodesDelimiters && attrValue && typeof attrValue === 'string') {
+    attrValue = keepDelimitersEscaped(attr.value, attrValue, attrName, options);
   }
 
   if (attrValue) {
@@ -1217,7 +1739,8 @@ const processOptions = (inputOptions) => {
           // A shortened URL can mean something else on its own, such as `javascript:…` or `//host`
           const { site, ignore_www: ignoreWww } = relateUrlOptions;
           const isSafe = resolveOrigin(url, site, ignoreWww) === resolveOrigin(text, site, ignoreWww);
-          return isSafe ? url : text;
+          // The URL parser drops line breaks and tabs, which may separate template delimiters
+          return isSafe && !formsTemplateCode(text, url, options.delimiters) ? url : text;
         } catch (err) {
           options.log(err);
           return text;
@@ -1227,6 +1750,15 @@ const processOptions = (inputOptions) => {
       options[key] = option;
     }
   });
+
+  // Minifying is kept from turning escaped template delimiters into template code
+  options.delimiters = createDelimiters(options.ignoreCustomFragments);
+  if (minifies(options.minifyCSS)) {
+    options.minifyCSS = guardCodeMinifier(options.minifyCSS, false, options);
+  }
+  if (minifies(options.minifyJS)) {
+    options.minifyJS = guardCodeMinifier(options.minifyJS, true, options);
+  }
   return options;
 };
 
@@ -1333,6 +1865,8 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
   }
 
   const buffer = [];
+  // Which entries in `buffer` are text
+  const bufferTexts = [];
   let charsPrevTag;
   let currentChars = '';
   let hasChars;
@@ -1493,6 +2027,11 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
     }
   };
 
+  // What text may start with that escaping its first character would break: character references,
+  // characters that numeric references don't stand for, and custom fragment placeholders
+  const reUnescapable = new RegExp('^(?:' + reUnescapableStart.source +
+    (uidAttr ? '|\\s*' + uidAttr + '[0-9]+' + uidAttr + '\\t?' : '') + ')+');
+
   if ((options.sortAttributes && typeof options.sortAttributes !== 'function') ||
     (options.sortClassName && typeof options.sortClassName !== 'function')) {
     await createSortFns(value, options, uidIgnore, uidAttr);
@@ -1514,6 +2053,7 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
 
   function truncateBuffer(length) {
     buffer.length = Math.max(0, length);
+    bufferTexts.length = buffer.length;
     if (buffer.length <= openLtIndex) {
       openLtIndex = -1;
     }
@@ -1584,7 +2124,21 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
         }
       }
     }
+    bufferTexts[buffer.length] = Boolean(isText);
     buffer.push(entry);
+  }
+
+  // The end of the text written last, back to the markup before it (a node that is removed
+  // leaves nothing, or an empty entry, between)
+  function getTextBefore(length) {
+    let text = '';
+    for (let i = buffer.length - 1; i >= 0 && text.length < length; i--) {
+      if (buffer[i] && !bufferTexts[i]) {
+        break;
+      }
+      text = buffer[i] + text;
+    }
+    return text.slice(-length);
   }
 
   // look for trailing whitespaces, bypass any inline tags
@@ -1793,8 +2347,15 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
     chars: async function (text, prevTag, nextTag) {
       prevTag = prevTag === '' ? 'comment' : prevTag;
       nextTag = nextTag === '' ? 'comment' : nextTag;
+      // Whether decoding the text would write template delimiters, so that it stays as written
+      let keepsDelimiters = false;
       if (options.decodeEntities && text && !specialContentTags.has(currentTag)) {
-        text = decodeHTML(text);
+        const decoded = decodeHTML(text);
+        // Text is written with every `<` escaped
+        keepsDelimiters = formsDelimitersEscaped(text, decoded, options.delimiters);
+        if (!keepsDelimiters) {
+          text = decoded;
+        }
       }
       if (options.collapseWhitespace) {
         if (!stackNoTrimWhitespace.length) {
@@ -1872,7 +2433,7 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
         optionalEndTag = '';
       }
       charsPrevTag = /^\s*$/.test(text) ? prevTag : 'comment';
-      if (options.decodeEntities && text && !specialContentTags.has(currentTag)) {
+      if (options.decodeEntities && text && !specialContentTags.has(currentTag) && !keepsDelimiters) {
         // Escape any `&` symbols that start either:
         // 1) a legacy named character reference (i.e. one that doesn't end with `;`)
         // 2) or any other character reference (i.e. one that does end with `;`)
@@ -1880,6 +2441,13 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
         // Note that `&` can be escaped as `&amp`, without the semi-colon.
         // https://mathiasbynens.be/notes/ambiguous-ampersands
         text = text.replace(reLegacyEntities, '&amp$1').replace(/</g, '&lt;');
+      }
+      // What was between this text and the one before may be gone
+      if (text && !specialContentTags.has(currentTag)) {
+        const before = getTextBefore(options.delimiters.reach + 1);
+        if (before) {
+          text = escapeJunction(before, text, options.delimiters, reUnescapable);
+        }
       }
       if (uidPattern && options.collapseWhitespace && stackNoTrimWhitespace.length) {
         text = text.replace(uidPattern, function (match, prefix, index) {
