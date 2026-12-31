@@ -11,6 +11,14 @@ function trimWhitespace(str) {
   return str && str.replace(/^[ \n\r\t\f]+/, '').replace(/[ \n\r\t\f]+$/, '');
 }
 
+function trimWhitespaceEnd(str) {
+  let end = str.length;
+  while (end > 0 && ' \n\r\t\f'.indexOf(str.charAt(end - 1)) !== -1) {
+    end--;
+  }
+  return str.slice(0, end);
+}
+
 function collapseWhitespaceAll(str) {
   // Non-breaking space is specifically handled inside the replacer function here:
   return str && str.replace(/[ \n\r\t\f\xA0]+/g, function (spaces) {
@@ -353,6 +361,25 @@ function escapeFallbackEnds(value, source) {
   return value.replace(reFallbackEnd, function (lt, tag) {
     return new RegExp('</' + tag + '[\\s/>]', 'i').test(source) ? lt : '&lt;';
   });
+}
+
+// Text whose first `<` that browsers read as the start of a tag or the like leaves no attribute
+// value or comment open, which would take in more than what is up to the next `>`
+const reTagOpen = /^(?:[^<]|<(?![a-z!/?]))*<(?=[a-z!/?])(?!!--)(?:[^=]|=\s*(?:"[^"]*"|'[^']*')|=(?!\s*["']))*$/i;
+// Text that would become markup right after a `<`
+const reJoinsLt = /^[a-z!/?]/i;
+
+/**
+ * @param {string} text
+ * @param {number} pos
+ * @returns {boolean} Whether a `<` or an unfinished tag name stands right before `pos`
+ */
+function splitsTag(text, pos) {
+  let start = pos;
+  while (start > 0 && !/[\s>]/.test(text.charAt(start - 1))) {
+    start--;
+  }
+  return /<(?:[a-z/!?]|$)/i.test(text.slice(start, pos));
 }
 
 // Whether `minifyCSS` or `minifyJS` changes code, which the defaults (also when wrapped for
@@ -1029,6 +1056,8 @@ async function createSortFns(value, options, uidIgnore, uidAttr) {
 }
 
 async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
+  // Whitespace the input ends in, which goes unless that end is kept as written
+  const inputEnd = value.slice(trimWhitespaceEnd(value).length);
   if (options.collapseWhitespace) {
     value = collapseWhitespace(value, options, true, true);
   }
@@ -1052,15 +1081,27 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
   const fallbacksOpen = [];
   // Whether the parser kept the rest as written, from where browsers end one of them early
   let restKept = false;
+  // Under `continueOnParseError`, the first text entry that may hold a `<` kept as text without
+  // a `>` after it, for `escapeOpenLt`, and whether markup right after it was checked
+  let openLtIndex = -1;
+  let openLtChecked = false;
+  let uidIgnorePlaceholderPattern;
 
   // temporarily replace ignored chunks with comments,
   // so that we don't have to worry what's there.
   // for all we care there might be
   // completely-horribly-broken-alien-non-html-emoj-cthulhu-filled content
-  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1) {
+  const ignoreMarkerLength = '<!-- htmlmin:ignore -->'.length;
+  value = value.replace(/<!-- htmlmin:ignore -->([\s\S]*?)<!-- htmlmin:ignore -->/g, function (match, group1, offset, string) {
+    // Without comments that split a tag, what stands around them would become one, so such a
+    // block is kept as written
+    if (splitsTag(string, offset) || splitsTag(string, offset + match.length - ignoreMarkerLength) || reTagOpen.test(group1.slice(group1.lastIndexOf('>') + 1))) {
+      return match;
+    }
     if (!uidIgnore) {
       uidIgnore = uniqueId(value);
       const pattern = new RegExp('^' + uidIgnore + '([0-9]+)$');
+      uidIgnorePlaceholderPattern = pattern;
       if (options.ignoreCustomComments) {
         options.ignoreCustomComments = options.ignoreCustomComments.slice();
       } else {
@@ -1169,12 +1210,19 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
     return fallbacksOpen.length > 0 && typeof code === 'string' && code.search(reFallbackEnd) !== -1;
   }
 
+  function truncateBuffer(length) {
+    buffer.length = Math.max(0, length);
+    if (buffer.length <= openLtIndex) {
+      openLtIndex = -1;
+    }
+  }
+
   function removeStartTag() {
     let index = buffer.length - 1;
     while (index > 0 && !/^<[^/!]/.test(buffer[index])) {
       index--;
     }
-    buffer.length = Math.max(0, index);
+    truncateBuffer(index);
   }
 
   function removeEndTag() {
@@ -1182,7 +1230,59 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
     while (index > 0 && !/^<\//.test(buffer[index])) {
       index--;
     }
-    buffer.length = Math.max(0, index);
+    truncateBuffer(index);
+  }
+
+  // Where a node was removed after a `<` kept as text, `next` moves up to it and would make it a
+  // tag (`<<!---->img>`), or become part of one, so such a `<` is written as a reference
+  // (browsers read what was removed as the end of the tag, and `next` as text)
+  function escapeOpenLt(next) {
+    if (openLtIndex === -1 || !next) {
+      return;
+    }
+    // A tag or comment may be removed yet, so for text after it, the `<` still counts; for
+    // another one right after it, there is nothing new to check
+    const isMarkup = next.length > 1 && next.charAt(0) === '<';
+    if (isMarkup && openLtChecked) {
+      return;
+    }
+    let index = buffer.length - 1;
+    let text = '';
+    for (; index >= openLtIndex; index--) {
+      const entry = buffer[index];
+      const end = entry.lastIndexOf('>') + 1;
+      text = entry.slice(end) + text;
+      if (end) {
+        break;
+      }
+    }
+    if (reTagOpen.test(text + next.charAt(0))) {
+      for (let i = Math.max(index, openLtIndex); i < buffer.length; i++) {
+        const entry = buffer[i];
+        const end = entry.lastIndexOf('>') + 1;
+        if (entry.indexOf('<', end) !== -1) {
+          buffer[i] = entry.slice(0, end) + entry.slice(end).replace(/</g, '&lt;');
+        }
+      }
+    } else if (isMarkup) {
+      openLtChecked = true;
+      return;
+    }
+    openLtIndex = -1;
+  }
+
+  // Adds a node to `buffer`, keeping a `<` kept as text before it from becoming a tag with it
+  function bufferPush(entry, isText) {
+    if (entry && options.continueOnParseError) {
+      escapeOpenLt(entry);
+      if (isText) {
+        openLtChecked = false;
+        if (openLtIndex === -1 && entry.lastIndexOf('<') > entry.lastIndexOf('>')) {
+          openLtIndex = buffer.length;
+        }
+      }
+    }
+    buffer.push(entry);
   }
 
   // look for trailing whitespaces, bypass any inline tags
@@ -1281,7 +1381,7 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
       const openTag = '<' + tag;
       const hasUnarySlash = unarySlash && options.keepClosingSlash;
 
-      buffer.push(openTag);
+      bufferPush(openTag);
 
       if (options.sortAttributes) {
         options.sortAttributes(tag, attrs);
@@ -1369,7 +1469,7 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
         if (autoGenerated && !options.includeAutoGeneratedTags) {
           optionalEndTag = '';
         } else {
-          buffer.push('</' + tag + '>');
+          bufferPush('</' + tag + '>');
         }
         charsPrevTag = '/' + tag;
         if (!inlineTags.has(tag)) {
@@ -1479,43 +1579,60 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
       if (text) {
         hasChars = true;
       }
-      buffer.push(text);
+      // Script and style sheet content is no text a `<` could be kept as
+      bufferPush(text, !specialContentTags.has(currentTag));
     },
-    comment: async function (text, nonStandard) {
+    // `markup` is what a bogus comment (`<!x>`, `</ x>`) is written as where it is kept
+    comment: async function (text, nonStandard, markup) {
+      // The markers of an `htmlmin:ignore` block go, so a `<` kept as text would join what it holds
+      if (openLtIndex !== -1 && uidIgnorePlaceholderPattern) {
+        const match = uidIgnorePlaceholderPattern.exec(text);
+        if (match && reJoinsLt.test(ignoredMarkupChunks[+match[1]])) {
+          let index = buffer.length - 1;
+          while (index > 0 && !buffer[index]) {
+            index--;
+          }
+          if (index >= 0 && /<$/.test(buffer[index])) {
+            buffer[index] = buffer[index].slice(0, -1) + '&lt;';
+          }
+        }
+      }
+
       const prefix = nonStandard ? '<!' : '<!--';
       const suffix = nonStandard ? '>' : '-->';
-      if (isConditionalComment(text)) {
+      if (!markup && isConditionalComment(text)) {
         const cleaned = await cleanConditionalComment(text, options, placeholders);
         text = prefix + (endsFallback(cleaned) ? text : cleaned) + suffix;
       } else if (options.removeComments) {
         if (isIgnoredComment(text, options)) {
-          text = '<!--' + text + '-->';
+          text = markup || '<!--' + text + '-->';
         } else {
           text = '';
         }
       } else {
-        text = prefix + text + suffix;
+        text = markup || prefix + text + suffix;
       }
       if (options.removeOptionalTags && text) {
         // preceding comments suppress tag omissions
         optionalStartTag = '';
         optionalEndTag = '';
       }
-      buffer.push(text);
+      bufferPush(text);
     },
     doctype: function (doctype) {
-      buffer.push(options.useShortDoctype
+      bufferPush(options.useShortDoctype
         ? '<!doctype' +
         (options.removeTagWhitespace ? '' : ' ') + 'html>'
         : collapseWhitespaceAll(doctype));
     },
     // The rest, from where browsers end a `noscript`, `noframes`, or `noembed` element earlier
-    // than the parser, is kept as written
+    // than the parser, or from markup it can't read, is kept as written
     ignore: function (text) {
       restKept = true;
       optionalStartTag = '';
       optionalEndTag = '';
-      buffer.push(text);
+      // Whitespace at the end may be content
+      bufferPush(options.collapseWhitespace ? trimWhitespaceEnd(text) + inputEnd : text);
     },
     warn: function (message) {
       options.log('Warning: ' + message);
@@ -1539,7 +1656,7 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
     squashTrailingWhitespace('br');
   }
 
-  return joinResultSegments(buffer, options, uidPattern
+  return joinResultSegments(buffer, options, restKept, uidPattern
     ? function (str) {
       return str.replace(uidPattern, function (match, prefix, index, suffix) {
         let chunk = ignoredCustomMarkupChunks[+index][0];
@@ -1567,7 +1684,7 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
     : identity);
 }
 
-function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
+function joinResultSegments(results, options, keepsEnd, restoreCustom, restoreIgnore) {
   let str;
   const maxLineLength = options.maxLineLength;
   const noNewlinesBeforeTagClose = options.noNewlinesBeforeTagClose;
@@ -1601,7 +1718,12 @@ function joinResultSegments(results, options, restoreCustom, restoreIgnore) {
   } else {
     str = restoreIgnore(restoreCustom(results.join('')));
   }
-  return options.collapseWhitespace ? collapseWhitespace(str, options, true, true) : str;
+  if (!options.collapseWhitespace) {
+    return str;
+  }
+  // Whitespace at the end of what was kept as written may be content
+  const kept = keepsEnd ? trimWhitespaceEnd(str) : str;
+  return collapseWhitespace(kept, options, true, !keepsEnd) + str.slice(kept.length);
 }
 
 export const minify = async function (value, options) {

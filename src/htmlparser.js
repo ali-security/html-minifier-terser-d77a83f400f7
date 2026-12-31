@@ -28,8 +28,6 @@
 
 /* global ActiveXObject, DOMDocument */
 
-import { replaceAsync } from './utils.js';
-
 class CaseInsensitiveSet extends Set {
   has(str) {
     return super.has(str.toLowerCase());
@@ -57,10 +55,94 @@ const qnameCapture = (function () {
   const ncname = '[' + letter + '_][' + letter + digit + '\\.\\-_' + combiningChar + extender + ']*';
   return '((?:' + ncname + '\\:)?' + ncname + ')';
 })();
-const startTagOpen = new RegExp('^<' + qnameCapture);
+// Browsers take in all that follows the start of a tag name up to whitespace, a slash, or a `>`
+// (`<textarea@x>` is no `textarea` element)
+const startTagOpen = new RegExp('^<(' + qnameCapture + '[^\\t\\n\\f\\r />]*)');
 const startTagClose = /^\s*(\/?)>/;
 export const endTag = new RegExp('^<\\/' + qnameCapture + '[^>]*>');
+const endTagOpen = new RegExp('^<\\/(' + qnameCapture + '[^\\t\\n\\f\\r />]*)');
 const doctype = /^<!DOCTYPE\s?[^>]+>/i;
+
+// Whether a tag name ends at a character (or at the end of the input), so that `</scriptx>`
+// names a different element and does not end this one
+function endsTagName(character) {
+  return character === '' || /[\t\n\f\r />]/.test(character);
+}
+
+/**
+ * Find the `>` that ends a tag for browsers, where only a quote right after a `=` opens a value
+ * https://html.spec.whatwg.org/multipage/parsing.html#before-attribute-name-state
+ * @param {string} html
+ * @param {number} pos - Position right after the tag name
+ * @returns {number} -1 if nothing ends it
+ */
+function findTagEnd(html, pos) {
+  const length = html.length;
+  const skip = function (pattern, matching) {
+    while (pos < length && pattern.test(html.charAt(pos)) === matching) {
+      pos++;
+    }
+  };
+  while (pos < length) {
+    skip(/[\t\n\f\r /]/, true);
+    if (html.charAt(pos) === '>') {
+      return pos;
+    }
+    // A name may start with a `=`
+    pos++;
+    skip(/[\t\n\f\r />=]/, false);
+    skip(/[\t\n\f\r ]/, true);
+    if (html.charAt(pos) !== '=') {
+      continue;
+    }
+    pos++;
+    skip(/[\t\n\f\r ]/, true);
+    const quote = html.charAt(pos);
+    if (quote === '"' || quote === '\'') {
+      const end = html.indexOf(quote, pos + 1);
+      if (end === -1) {
+        return -1;
+      }
+      pos = end + 1;
+    } else {
+      skip(/[\t\n\f\r >]/, false);
+    }
+  }
+  return -1;
+}
+
+/**
+ * @param {string} text - The input from the start of the content on
+ * @param {string} tag - Lowercase element name
+ * @returns {{content: string, length: number} | null} What the element holds and how far it
+ *   reaches (-1 where its end tag is never closed), or `null` where no end tag of its own follows
+ */
+function findRawTextEnd(text, tag) {
+  const nameEnd = tag.length + 2;
+  for (let candidate = text.indexOf('</'); candidate !== -1; candidate = text.indexOf('</', candidate + 2)) {
+    if (text.slice(candidate + 2, candidate + nameEnd).toLowerCase() !== tag || !endsTagName(text.charAt(candidate + nameEnd))) {
+      continue;
+    }
+    // What follows the name is not part of it, and the tag ends at the next bracket outside
+    // its attribute values
+    const end = findTagEnd(text, candidate + nameEnd);
+    return { content: text.slice(0, candidate), length: end === -1 ? -1 : end + 1 };
+  }
+  return null;
+}
+
+/**
+ * @param {string} input
+ * @returns {{name: string, end: number} | null} The end tag `input` starts with, and the position
+ *   of the `>` that ends it (-1 where none does), or `null` where none starts there
+ */
+function matchEndTag(input) {
+  const open = input.match(endTagOpen);
+  if (!open) {
+    return null;
+  }
+  return { name: open[1], end: findTagEnd(input, open[0].length) };
+}
 
 let IS_REGEX_CAPTURING_BROKEN = false;
 'x'.replace(/x(.)?/g, function (m, g) {
@@ -90,8 +172,6 @@ export const fallback = new CaseInsensitiveSet(['noembed', 'noframes', 'noscript
 // HTML5 tags https://html.spec.whatwg.org/multipage/indices.html#elements-3
 // Phrasing Content https://html.spec.whatwg.org/multipage/dom.html#phrasing-content
 const nonPhrasing = new CaseInsensitiveSet(['address', 'article', 'aside', 'base', 'blockquote', 'body', 'caption', 'col', 'colgroup', 'dd', 'details', 'dialog', 'div', 'dl', 'dt', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'header', 'hgroup', 'hr', 'html', 'legend', 'li', 'menuitem', 'meta', 'ol', 'optgroup', 'option', 'param', 'rp', 'rt', 'source', 'style', 'summary', 'tbody', 'td', 'tfoot', 'th', 'thead', 'title', 'tr', 'track', 'ul']);
-
-const reCache = {};
 
 function attrForHandler(handler) {
   let pattern = singleAttrIdentifier.source +
@@ -192,15 +272,23 @@ export class HTMLParser {
           }
 
           // End tag:
-          const endTagMatch = html.match(endTag);
+          const endTagMatch = matchEndTag(html);
           if (endTagMatch) {
-            // Unless it is the end tag browsers go by itself
-            if (await keepsRest(endTagMatch[0].length, 1)) {
+            // Browsers drop an end tag that is never closed with all that follows
+            if (endTagMatch.end === -1) {
+              warnUnclosed();
+              await keepRest();
               continue;
             }
-            html = html.substring(endTagMatch[0].length);
-            await replaceAsync(endTagMatch[0], endTag, parseEndTag);
-            prevTag = '/' + endTagMatch[1].toLowerCase();
+            const endTagLength = endTagMatch.end + 1;
+            // Unless it is the end tag browsers go by itself
+            if (await keepsRest(endTagLength, 1)) {
+              continue;
+            }
+            const endTagText = html.substring(0, endTagLength);
+            html = html.substring(endTagLength);
+            await parseEndTag(endTagText, endTagMatch.name);
+            prevTag = '/' + endTagMatch.name.toLowerCase();
             continue;
           }
 
@@ -218,6 +306,35 @@ export class HTMLParser {
 
           // Treat `<` as text
           if (handler.continueOnParseError) {
+            // Browsers read `<!` without a comment, doctype, or CDATA section, and `</` without
+            // a letter for a name, as a bogus comment up to the next `>` (or the end of the
+            // input), never as text, and drop `</>`
+            if (/^<(?:!(?!--|\[|doctype)|\/[^a-zA-Z])/i.test(html)) {
+              const bogusEnd = html.indexOf('>', 2);
+              const bogusLength = bogusEnd === -1 ? html.length : bogusEnd + 1;
+              if (await keepsRest(bogusLength)) {
+                continue;
+              }
+              if (html.substring(0, bogusLength) !== '</>') {
+                if (handler.comment) {
+                  // The markup stays as written, where the comment is kept
+                  await handler.comment(html.substring(2, bogusEnd === -1 ? html.length : bogusEnd), true /* non-standard */, html.substring(0, bogusLength));
+                }
+                prevTag = '';
+              }
+              html = html.substring(bogusLength);
+              continue;
+            }
+            // Changing what follows a `<` that browsers read as the start of a tag, comment,
+            // or the like, or writing that `<` as text, could bring to life what they read as
+            // part of it, so everything from there on is kept as written
+            if (/^<[a-zA-Z!/?]/.test(html)) {
+              if (handler.warn) {
+                handler.warn('Kept everything from here as written: ' + getPosition(fullHtml.length - html.length));
+              }
+              await keepRest();
+              continue;
+            }
             textEnd = html.indexOf('<', 1);
           }
         }
@@ -239,9 +356,9 @@ export class HTMLParser {
         if (nextTagMatch) {
           nextTag = nextTagMatch.tagName;
         } else {
-          nextTagMatch = html.match(endTag);
-          if (nextTagMatch) {
-            nextTag = '/' + nextTagMatch[1];
+          nextTagMatch = matchEndTag(html);
+          if (nextTagMatch && nextTagMatch.end !== -1) {
+            nextTag = '/' + nextTagMatch.name;
           } else {
             nextTag = '';
           }
@@ -253,26 +370,33 @@ export class HTMLParser {
         prevTag = '';
       } else {
         const stackedTag = lastTag.toLowerCase();
-        const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
-
-        const rawText = reStackedTag.exec(html);
-        if (rawText && await keepsRest(rawText[0].length)) {
+        // The end tag is read as browsers read it: Its name ends as in `endsTagName`, and the
+        // tag ends at the next `>` outside quoted attribute values
+        const rawText = findRawTextEnd(html, stackedTag);
+        if (rawText && rawText.length !== -1 && await keepsRest(rawText.length)) {
+          continue;
+        }
+        // Browsers drop an end tag that is never closed with all that follows, so what the
+        // element holds is kept as written, too
+        if (rawText && rawText.length === -1) {
+          warnUnclosed(rawText.content.length);
+          await keepRest();
           continue;
         }
 
-        html = await replaceAsync(html, reStackedTag, async (_, text) => {
+        if (rawText) {
+          let text = rawText.content;
           if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
             text = text
               .replace(/<!--([\s\S]*?)-->/g, '$1')
               .replace(/<!\[CDATA\[([\s\S]*?)]]>/g, '$1');
           }
 
+          html = html.substring(rawText.length);
           if (handler.chars) {
             await handler.chars(text);
           }
-
-          return '';
-        });
+        }
 
         await parseEndTag('</' + stackedTag + '>', stackedTag);
       }
@@ -288,10 +412,35 @@ export class HTMLParser {
     }
 
     function findFallbackEnd(tag, pos) {
-      const pattern = new RegExp('</' + tag + '[\\s/>]', 'gi');
+      // A tag name ends as in `endsTagName`
+      const pattern = new RegExp('</' + tag + '[\\t\\n\\f\\r />]', 'gi');
       pattern.lastIndex = pos;
       const match = pattern.exec(fullHtml);
       return match ? match.index : fullHtml.length;
+    }
+
+    function getPosition(index) {
+      const lines = fullHtml.slice(0, index).split('\n');
+      return 'line ' + lines.length + ', column ' + (lines[lines.length - 1].length + 1);
+    }
+
+    // Keeps the rest of the input as written, without end tags for what is open
+    async function keepRest() {
+      if (handler.ignore) {
+        await handler.ignore(html);
+      }
+      html = '';
+      stack.length = 0;
+      lastTag = '';
+      fallbackEnds = [];
+    }
+
+    // Browsers drop an end tag that is never closed with all that follows
+    function warnUnclosed(offset = 0) {
+      if (handler.warn) {
+        handler.warn('Kept everything from ' + getPosition(fullHtml.length - html.length + offset) +
+          ' as written, as the end tag there is never closed');
+      }
     }
 
     // Where the markup that is next holds the end tag browsers end a `noscript`, `noframes`, or
@@ -307,17 +456,10 @@ export class HTMLParser {
         return false;
       }
       if (handler.warn) {
-        const lines = fullHtml.slice(0, fallbackEnd.index).split('\n');
-        handler.warn('Kept everything from line ' + lines.length + ', column ' + (lines[lines.length - 1].length + 1) +
+        handler.warn('Kept everything from ' + getPosition(fallbackEnd.index) +
           ' as written, as browsers end the `' + fallbackEnd.tag + '` element there');
       }
-      if (handler.ignore) {
-        await handler.ignore(html);
-      }
-      html = '';
-      stack.length = 0;
-      lastTag = '';
-      fallbackEnds = [];
+      await keepRest();
       return true;
     }
 
@@ -325,6 +467,7 @@ export class HTMLParser {
       const start = input.match(startTagOpen);
       if (start) {
         const match = {
+          // The whole name browsers read
           tagName: start[1],
           attrs: []
         };
