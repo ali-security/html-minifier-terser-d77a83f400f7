@@ -2838,6 +2838,50 @@ test('processScripts', async () => {
   })).toBe(output);
 });
 
+test('processScripts keeps templates as written where minifying would end or leave the element', async () => {
+  const processScripts = ['text/x-template'];
+  const wrap = (content, tag = 'script') => `<${tag} type="text/x-template">${content}</${tag}><p>a</p>`;
+  // Decodes CSS escapes (e.g., `\3c` to `<`) as Lightning CSS does, unlike clean-css
+  const minifyCSS = (text) => text.replace(/\\([0-9a-fA-F]{1,6})\s?/g, (match, hex) => String.fromCodePoint(parseInt(hex, 16)));
+
+  const cases = [
+    ['<p title="&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;">a</p>', { decodeEntities: true }],
+    ['<p title="&lt;/SCRIPT &gt;">a</p>', { decodeEntities: true }],
+    ['<style>p::after { content: "\\3c/script>" }</style>', { minifyCSS }],
+    ['<p style="content: \'\\3c/script>\'">a</p>', { minifyCSS }],
+    // `<!--<script>` makes the parser skip the next `</script>`
+    ['<p title="&lt;!--&lt;script&gt;">a</p>', { decodeEntities: true }],
+    ['<style>p::after { content: "\\3c!--\\3cscript>" }</style>', { minifyCSS }],
+    ['<!--a--><p title="&lt;!--&lt;script&gt;">a</p>', { decodeEntities: true }],
+    ['<p title="&lt;/style&gt;&lt;img src=x onerror=alert(1)&gt;">a</p>', { decodeEntities: true }, 'style']
+  ];
+  for (const [content, options, tag] of cases) {
+    const input = wrap(content, tag);
+    expect(await minify(input, { ...options, processScripts })).toBe(input);
+  }
+
+  // `decodeEntities` keeps escaping `<` in (escapable raw) text here, so that it does not end
+  // the element around the template
+  const escapedCases = [
+    ['<textarea>&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;</textarea>', '<textarea>&lt;/script>&lt;img src=x onerror=alert(1)></textarea>'],
+    ['<title>&lt;/script&gt;</title>', '<title>&lt;/script></title>'],
+    ['<textarea>&lt;/style&gt;</textarea>', '<textarea>&lt;/style></textarea>', 'style']
+  ];
+  for (const [content, output, tag] of escapedCases) {
+    expect(await minify(wrap(content, tag), { decodeEntities: true, processScripts })).toBe(wrap(output, tag));
+  }
+
+  // What doesn’t affect the element itself is still minified
+  expect(await minify(wrap('<p title="&lt;/style&gt;&lt;/scripts&gt;&lt;script&gt;">a</p>'), { decodeEntities: true, processScripts }))
+    .toBe(wrap('<p title="</style></scripts><script>">a</p>'));
+  for (const comment of ['<!--a-->', '<!-->', '<!--->']) {
+    expect(await minify(wrap(`<p title="${comment}&lt;script&gt;">a</p>`), { decodeEntities: true, processScripts }))
+      .toBe(wrap(`<p title="${comment}<script>">a</p>`));
+  }
+  expect(await minify(wrap('<p title="&lt;/script&gt;">a</p>', 'style'), { decodeEntities: true, processScripts }))
+    .toBe(wrap('<p title="</script>">a</p>', 'style'));
+});
+
 test('ignore', async () => {
   let input, output;
 

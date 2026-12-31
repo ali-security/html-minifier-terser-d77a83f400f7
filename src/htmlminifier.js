@@ -494,11 +494,43 @@ async function cleanConditionalComment(comment, options, placeholders) {
     : comment;
 }
 
-async function processScript(text, options, currentAttrs, placeholders) {
+// A tag name ends at whitespace, a slash, or the closing bracket, so `</scriptx>` names a
+// different element and leaves the element running, as it does for browsers
+const reScriptEnd = /<\/script(?=[\s/>])/i;
+const reStyleEnd = /<\/style(?=[\s/>])/i;
+
+// Whether content would end the `script` or `style` element holding it, or,
+// by way of `<script` after an open `<!--`, keep a `script` element from ending at its end tag
+// https://html.spec.whatwg.org/multipage/scripting.html#restrictions-for-contents-of-script-elements
+function breaksRawText(content, tag) {
+  if (tag !== 'script') {
+    return content.search(reStyleEnd) !== -1;
+  }
+  if (content.search(reScriptEnd) !== -1) {
+    return true;
+  }
+  let start = 0;
+  while ((start = content.indexOf('<!--', start)) !== -1) {
+    // The dashes of `<!--` may be those of `-->`, too (`<!-->`)
+    const end = content.indexOf('-->', start + 2);
+    if (/<script[\s/>]/i.test(content.slice(start, end === -1 ? undefined : end))) {
+      return true;
+    }
+    if (end === -1) {
+      return false;
+    }
+    start = end + 3;
+  }
+  return false;
+}
+
+async function processScript(text, options, tag, currentAttrs, placeholders) {
   for (let i = 0, len = currentAttrs.length; i < len; i++) {
     if (currentAttrs[i].name.toLowerCase() === 'type' &&
       options.processScripts.indexOf(currentAttrs[i].value) > -1) {
-      return await minifyHTML(text, options, undefined, placeholders);
+      // Minifying may decode what the template escapes for the element around it
+      const minified = await minifyHTML(text, options, undefined, placeholders);
+      return breaksRawText(minified, tag) ? text : minified;
     }
   }
   return text;
@@ -1350,7 +1382,7 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
         }
       }
       if (options.processScripts && specialContentTags.has(currentTag)) {
-        text = await processScript(text, options, currentAttrs, placeholders);
+        text = await processScript(text, options, currentTag, currentAttrs, placeholders);
       }
       if (isExecutableScript(currentTag, currentAttrs)) {
         text = await options.minifyJS(text);
