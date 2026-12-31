@@ -2964,6 +2964,105 @@ test('noscript', async () => {
     '<noscript><a href="#">External Link</a></noscript>');
 });
 
+test('noscript, noframes and noembed keep decoded end tags from ending the element', async () => {
+  const code = 'img src=x onerror=alert(1)';
+  // Decodes CSS escapes (e.g., `\3c` to `<`) as Lightning CSS does, unlike clean-css
+  const minifyCSS = (text) => text.replace(/\\([0-9a-fA-F]{1,6})\s?/g, (match, hex) => String.fromCodePoint(parseInt(hex, 16)));
+
+  for (const tag of ['noscript', 'noframes', 'noembed']) {
+    const payload = `&lt;/${tag}&gt;&lt;${code}&gt;`;
+    const css = `\\3c/${tag}\\3e\\3c${code}\\3e`;
+    const js = `\\x3c/${tag}>\\x3c${code}>`;
+
+    const cases = [
+      [`<img alt="${payload}">`, `<img alt="&lt;/${tag}><${code}>">`, { decodeEntities: true }],
+      // `decodeEntities` escapes every `<` in text
+      [`<textarea>${payload}</textarea>`, `<textarea>&lt;/${tag}>&lt;${code}></textarea>`, { decodeEntities: true }],
+      [`<title>${payload}</title>`, `<title>&lt;/${tag}>&lt;${code}></title>`, { decodeEntities: true }],
+      // `srcdoc` is not minified
+      [`<iframe srcdoc="<p title='${payload}'> x</p>"></iframe>`, `<iframe srcdoc="<p title='${payload}'> x</p>"></iframe>`, { collapseWhitespace: true }],
+      [`<p style='content:"${css}"'>x</p>`, `<p style='content:"&lt;/${tag}><${code}>"'>x</p>`, { minifyCSS }],
+      [`<a onclick='a("${js}")'>x</a>`, `<a onclick='a("&lt;/${tag}><${code}>")'>x</a>`, { minifyJS: true }],
+      // Scripts and style sheets have no escape that is safe anywhere, so they stay as written
+      [`<style>a{content:"${css}"}</style>`, `<style>a{content:"${css}"}</style>`, { minifyCSS }],
+      [`<svg><style>a{content:"${css}"}</style></svg>`, `<svg><style>a{content:"${css}"}</style></svg>`, { minifyCSS }],
+      [`<script>a( "${js}" )</script>`, `<script>a( "${js}" )</script>`, { minifyJS: true }]
+    ];
+    for (const [content, output, options] of cases) {
+      expect(await minify(`<${tag}>${content}</${tag}>`, options)).toBe(`<${tag}>${output}</${tag}>`);
+    }
+  }
+
+  // An end tag of another element closes none of them
+  expect(await minify('<noframes></noscript><script>a( "\\x3c/noframes>" )</script>', { minifyJS: true }))
+    .toBe('<noframes><script>a( "\\x3c/noframes>" )</script></noframes>');
+
+  // Templates are minified apart from the element around them
+  const template = '<script type="text/x-t"><style>a{content:"\\3c/noscript\\3e"}</style></script>';
+  const optionsTemplate = { minifyCSS, processScripts: ['text/x-t'] };
+  expect(await minify(`<noscript>${template}</noscript>`, optionsTemplate)).toBe(`<noscript>${template}</noscript>`);
+  expect(await minify(template, optionsTemplate)).toBe('<script type="text/x-t"><style>a{content:"</noscript>"}</style></script>');
+
+  // So are conditional comments
+  const conditional = '<!--[if IE]><script>a( "\\x3c/noscript>\\x3cimg src=x onerror=alert(1)>" )</script><![endif]-->';
+  const optionsConditional = { minifyJS: true, processConditionalComments: true };
+  expect(await minify(`<noscript>${conditional}</noscript>`, optionsConditional)).toBe(`<noscript>${conditional}</noscript>`);
+  expect(await minify(conditional, optionsConditional)).toBe('<!--[if IE]><script>a("</noscript><img src=x onerror=alert(1)>")</script><![endif]-->');
+
+  // Elsewhere, scripts are minified all the same
+  expect(await minify('<noscript>x</noscript><script>a( "<\\/noscript>" )</script>', { minifyJS: true })).toBe('<noscript>x</noscript><script>a("</noscript>")</script>');
+
+  // Decoded markup is escaped next to an end tag of another element in the source; where the
+  // source has one of the element itself, browsers end it there, and it stays as written
+  for (const [input, output] of [
+    ['<a title="</noscript>&lt;/noframes><b>">x</a>', '<a title="</noscript>&lt;/noframes><b>">x</a>'],
+    ['<a title="</noframes>&lt;b>">x</a>', '<a title="</noframes>&lt;b>">x</a>'],
+    ['<a title="</noframes>" rel="&lt;b>">x</a>', '<a title="</noframes>" rel="&lt;b>">x</a>']
+  ]) {
+    expect(await minify(`<noframes>${input}</noframes>`, { decodeEntities: true })).toBe(`<noframes>${output}</noframes>`);
+  }
+});
+
+test('noscript, noframes and noembed keep everything as written from where browsers end the element early', async () => {
+  const options = { collapseWhitespace: true, decodeEntities: true, minifyCSS: true, removeComments: true };
+  const payload = '<svg><style>/*</noscript>*/</style><title>&lt;img src=x onerror=alert(1)></title></svg></noscript>  <p>x</p>';
+
+  for (const nested of ['<style>/* </noscript> */</style>', '<script>"</noscript>"</script>', '<!-- </noscript> -->', '<iframe>']) {
+    expect(await minify(`<p>a  b</p>  <noscript>${nested}${payload}`, options)).toBe(`<p>a b</p><noscript>${nested}${payload}`);
+  }
+  // The end tag in a `textarea` element, whose content the parser reads as markup, ends both elements
+  expect(await minify(`<p>a  b</p>  <noscript><textarea></noscript></textarea>${payload}`, options))
+    .toBe('<p>a b</p><noscript><textarea></textarea></noscript><svg><style></style><title>&lt;img src=x onerror=alert(1)></title></svg><p>x</p>');
+
+  // The same goes for the other two, and is reported
+  for (const tag of ['noframes', 'noembed']) {
+    const messages = [];
+    const input = `<${tag}>\n<style>/* </${tag}> */</style>  <b>x</b></${tag}>`;
+    expect(await minify(input, { ...options, log: message => { messages.push(message); } })).toBe(input.replace('\n', ''));
+    expect(messages[0]).toBe(`Warning: Kept everything from line 2, column 11 as written, as browsers end the \`${tag}\` element there`);
+  }
+
+  // End tags of other elements, and those outside, change nothing
+  expect(await minify('<style>/* </noscript> */</style><noscript><style>/* </noframes> */ a { b: c }</style>  <!-- x --></noscript>  <b>x</b>', options))
+    .toBe('<style></style><noscript><style>a{b:c}</style></noscript><b>x</b>');
+
+  // Markup that minifying drops or rewrites, holding the end tag browsers go by, leaves the end
+  // to a later one (in an attribute value, a script, or a comment) otherwise
+  const rest = '<p title="</noscript><img src=x onerror=alert(1)>">x</p><script>"</noscript><img src=x onerror=alert(1)>"</script></noscript>';
+  const optionsAll = { decodeEntities: true, minifyCSS: true, minifyJS: true, removeComments: true, useShortDoctype: true };
+  for (const nested of ['<!-- </noscript> -->', '<![CDATA[</noscript>]]>', '<!DOCTYPE </noscript>>', '<script>"</noscript>"</script>', '<style>/* </noscript> */</style>', '<b>x</b </noscript>>']) {
+    expect(await minify(`<noscript>${nested}${rest}`, optionsAll)).toBe(`<noscript>${nested}${rest}`);
+  }
+  expect(await minify(`<noscript/><!-- </noscript> -->${rest}`, optionsAll)).toBe(`<noscript><!-- </noscript> -->${rest}`);
+
+  // An end tag in an attribute value is where browsers end the element, too, so that what
+  // follows stays as written rather than a later end tag taking over
+  for (const extra of [{}, optionsAll]) {
+    const input = '<noscript><p title="</noscript>"><!-- </noscript><img src=x onerror=alert(1)> --></noscript>';
+    expect(await minify(input, extra)).toBe(input);
+  }
+});
+
 test('max line length', async () => {
   let input;
   const options = { maxLineLength: 25 };

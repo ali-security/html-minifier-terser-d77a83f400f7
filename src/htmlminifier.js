@@ -3,7 +3,7 @@ import { decodeHTMLStrict, decodeHTML } from 'entities';
 import RelateURL from 'relateurl';
 import { minify as terser } from 'terser';
 
-import { HTMLParser, endTag } from './htmlparser.js';
+import { HTMLParser, endTag, fallback } from './htmlparser.js';
 import TokenChain from './tokenchain.js';
 import { replaceAsync } from './utils.js';
 
@@ -332,6 +332,26 @@ function holdsOpenReference(value, placeholders) {
     return Array.from(value.matchAll(pattern)).some(function (match) {
       return !/^\s/.test(placeholders.toSource(match[1]));
     });
+  });
+}
+
+// The `<` of an end tag of a `noscript`, `noframes`, or `noembed` element, whose content
+// browsers read as raw text that ends at that tag, even within an attribute value or a script
+const reFallbackEnd = /<(?=\/(noscript|noframes|noembed)[\s/>])/gi;
+
+/**
+ * Escape the end tags of `noscript`, `noframes`, and `noembed` elements that decoding references
+ * or CSS and JavaScript escapes wrote into a value, as they would end such an element around it
+ * (where the source has one, browsers end the element there already, so that is left as written)
+ * @param {string} value - Attribute value, minified
+ * @param {string} source - Attribute value, as written
+ */
+function escapeFallbackEnds(value, source) {
+  if (typeof value !== 'string' || value.indexOf('</') === -1) {
+    return value;
+  }
+  return value.replace(reFallbackEnd, function (lt, tag) {
+    return new RegExp('</' + tag + '[\\s/>]', 'i').test(source) ? lt : '&lt;';
   });
 }
 
@@ -732,6 +752,10 @@ async function normalizeAttr(attr, attrs, tag, options, placeholders) {
     attrValue = escapeReferences(attrValue);
   }
 
+  if (attrValue) {
+    attrValue = escapeFallbackEnds(attrValue, attr.value);
+  }
+
   return {
     attr,
     name: attrName,
@@ -1024,6 +1048,10 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
   let uidIgnore;
   let uidAttr;
   let uidPattern;
+  // The open elements whose end tag, in a script, ends them (see `reFallbackEnd`)
+  const fallbacksOpen = [];
+  // Whether the parser kept the rest as written, from where browsers end one of them early
+  let restKept = false;
 
   // temporarily replace ignored chunks with comments,
   // so that we don't have to worry what's there.
@@ -1135,6 +1163,12 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
     return options.canTrimWhitespace(tag, attrs, canTrimWhitespace);
   }
 
+  // Minifying decodes escapes, which may write the end tag of a `noscript` element around the
+  // code, so that the code is kept as written there
+  function endsFallback(code) {
+    return fallbacksOpen.length > 0 && typeof code === 'string' && code.search(reFallbackEnd) !== -1;
+  }
+
   function removeStartTag() {
     let index = buffer.length - 1;
     while (index > 0 && !/^<[^/!]/.test(buffer[index])) {
@@ -1238,6 +1272,12 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
         }
       }
 
+      // Browsers ignore the slash of a start tag here, so that, with one, the element is
+      // taken to stay open
+      if (fallback.has(tag)) {
+        fallbacksOpen.push(tag.toLowerCase());
+      }
+
       const openTag = '<' + tag;
       const hasUnarySlash = unarySlash && options.keepClosingSlash;
 
@@ -1288,6 +1328,13 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
         if (stackNoCollapseWhitespace.length &&
           tag === stackNoCollapseWhitespace[stackNoCollapseWhitespace.length - 1]) {
           stackNoCollapseWhitespace.pop();
+        }
+      }
+
+      if (fallbacksOpen.length) {
+        const index = fallbacksOpen.lastIndexOf(tag.toLowerCase());
+        if (index !== -1) {
+          fallbacksOpen.splice(index, 1);
         }
       }
 
@@ -1382,13 +1429,22 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
         }
       }
       if (options.processScripts && specialContentTags.has(currentTag)) {
-        text = await processScript(text, options, currentTag, currentAttrs, placeholders);
+        const processed = await processScript(text, options, currentTag, currentAttrs, placeholders);
+        if (!endsFallback(processed)) {
+          text = processed;
+        }
       }
       if (isExecutableScript(currentTag, currentAttrs)) {
-        text = await options.minifyJS(text);
+        const minified = await options.minifyJS(text);
+        if (!endsFallback(minified)) {
+          text = minified;
+        }
       }
       if (isStyleSheet(currentTag, currentAttrs)) {
-        text = await options.minifyCSS(text);
+        const minified = await options.minifyCSS(text);
+        if (!endsFallback(minified)) {
+          text = minified;
+        }
       }
       if (options.removeOptionalTags && text) {
         // <html> may be omitted if first thing inside is not comment
@@ -1429,7 +1485,8 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
       const prefix = nonStandard ? '<!' : '<!--';
       const suffix = nonStandard ? '>' : '-->';
       if (isConditionalComment(text)) {
-        text = prefix + await cleanConditionalComment(text, options, placeholders) + suffix;
+        const cleaned = await cleanConditionalComment(text, options, placeholders);
+        text = prefix + (endsFallback(cleaned) ? text : cleaned) + suffix;
       } else if (options.removeComments) {
         if (isIgnoredComment(text, options)) {
           text = '<!--' + text + '-->';
@@ -1451,6 +1508,17 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
         ? '<!doctype' +
         (options.removeTagWhitespace ? '' : ' ') + 'html>'
         : collapseWhitespaceAll(doctype));
+    },
+    // The rest, from where browsers end a `noscript`, `noframes`, or `noembed` element earlier
+    // than the parser, is kept as written
+    ignore: function (text) {
+      restKept = true;
+      optionalStartTag = '';
+      optionalEndTag = '';
+      buffer.push(text);
+    },
+    warn: function (message) {
+      options.log('Warning: ' + message);
     }
   });
 
@@ -1467,7 +1535,7 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
       removeEndTag();
     }
   }
-  if (options.collapseWhitespace) {
+  if (options.collapseWhitespace && !restKept) {
     squashTrailingWhitespace('br');
   }
 

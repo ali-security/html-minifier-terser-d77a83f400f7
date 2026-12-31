@@ -83,6 +83,10 @@ const fillAttrs = new CaseInsensitiveSet(['checked', 'compact', 'declare', 'defe
 // Special Elements (can contain anything)
 const special = new CaseInsensitiveSet(['script', 'style']);
 
+// Elements whose content browsers read as raw text (`noscript` with scripting enabled), which
+// ends at the first end tag of that name, even within an attribute value, comment, or script
+export const fallback = new CaseInsensitiveSet(['noembed', 'noframes', 'noscript']);
+
 // HTML5 tags https://html.spec.whatwg.org/multipage/indices.html#elements-3
 // Phrasing Content https://html.spec.whatwg.org/multipage/dom.html#phrasing-content
 const nonPhrasing = new CaseInsensitiveSet(['address', 'article', 'aside', 'base', 'blockquote', 'body', 'caption', 'col', 'colgroup', 'dd', 'details', 'dialog', 'div', 'dl', 'dt', 'fieldset', 'figcaption', 'figure', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'header', 'hgroup', 'hr', 'html', 'legend', 'li', 'menuitem', 'meta', 'ol', 'optgroup', 'option', 'param', 'rp', 'rt', 'source', 'style', 'summary', 'tbody', 'td', 'tfoot', 'th', 'thead', 'title', 'tr', 'track', 'ul']);
@@ -125,10 +129,14 @@ export class HTMLParser {
   async parse() {
     let html = this.html;
     const handler = this.handler;
+    const fullHtml = html;
 
     const stack = []; let lastTag;
     const attribute = attrForHandler(handler);
     let last, prevTag, nextTag;
+    // Where browsers end the `noscript`, `noframes`, or `noembed` elements entered: at the first
+    // end tag of that name after the start tag, also within comments or raw text
+    let fallbackEnds = [];
     while (html) {
       last = html;
       // Make sure we're not in a script or style element
@@ -140,6 +148,9 @@ export class HTMLParser {
             const commentEnd = html.indexOf('-->');
 
             if (commentEnd >= 0) {
+              if (await keepsRest(commentEnd + 3)) {
+                continue;
+              }
               if (handler.comment) {
                 await handler.comment(html.substring(4, commentEnd));
               }
@@ -154,6 +165,9 @@ export class HTMLParser {
             const conditionalEnd = html.indexOf(']>');
 
             if (conditionalEnd >= 0) {
+              if (await keepsRest(conditionalEnd + 2)) {
+                continue;
+              }
               if (handler.comment) {
                 await handler.comment(html.substring(2, conditionalEnd + 1), true /* non-standard */);
               }
@@ -166,6 +180,9 @@ export class HTMLParser {
           // Doctype:
           const doctypeMatch = html.match(doctype);
           if (doctypeMatch) {
+            if (await keepsRest(doctypeMatch[0].length)) {
+              continue;
+            }
             if (handler.doctype) {
               handler.doctype(doctypeMatch[0]);
             }
@@ -177,6 +194,10 @@ export class HTMLParser {
           // End tag:
           const endTagMatch = html.match(endTag);
           if (endTagMatch) {
+            // Unless it is the end tag browsers go by itself
+            if (await keepsRest(endTagMatch[0].length, 1)) {
+              continue;
+            }
             html = html.substring(endTagMatch[0].length);
             await replaceAsync(endTagMatch[0], endTag, parseEndTag);
             prevTag = '/' + endTagMatch[1].toLowerCase();
@@ -186,6 +207,9 @@ export class HTMLParser {
           // Start tag:
           const startTagMatch = parseStartTag(html);
           if (startTagMatch) {
+            if (await keepsRest(html.length - startTagMatch.rest.length)) {
+              continue;
+            }
             html = startTagMatch.rest;
             await handleStartTag(startTagMatch);
             prevTag = startTagMatch.tagName.toLowerCase();
@@ -198,6 +222,9 @@ export class HTMLParser {
           }
         }
 
+        if (await keepsRest(textEnd >= 0 ? textEnd : html.length)) {
+          continue;
+        }
         let text;
         if (textEnd >= 0) {
           text = html.substring(0, textEnd);
@@ -228,6 +255,11 @@ export class HTMLParser {
         const stackedTag = lastTag.toLowerCase();
         const reStackedTag = reCache[stackedTag] || (reCache[stackedTag] = new RegExp('([\\s\\S]*?)</' + stackedTag + '[^>]*>', 'i'));
 
+        const rawText = reStackedTag.exec(html);
+        if (rawText && await keepsRest(rawText[0].length)) {
+          continue;
+        }
+
         html = await replaceAsync(html, reStackedTag, async (_, text) => {
           if (stackedTag !== 'script' && stackedTag !== 'style' && stackedTag !== 'noscript') {
             text = text
@@ -253,6 +285,40 @@ export class HTMLParser {
     if (!handler.partialMarkup) {
       // Clean up any remaining tags
       await parseEndTag();
+    }
+
+    function findFallbackEnd(tag, pos) {
+      const pattern = new RegExp('</' + tag + '[\\s/>]', 'gi');
+      pattern.lastIndex = pos;
+      const match = pattern.exec(fullHtml);
+      return match ? match.index : fullHtml.length;
+    }
+
+    // Where the markup that is next holds the end tag browsers end a `noscript`, `noframes`, or
+    // `noembed` element at, they read what follows differently than the parser does (as markup
+    // within a tag, comment, or raw text, or as raw text of the element), so that from there on,
+    // only the source is safe to write
+    async function keepsRest(length, from = 0) {
+      const pos = fullHtml.length - html.length;
+      const fallbackEnd = fallbackEnds.find(function (end) {
+        return end.index >= pos + from && end.index < pos + length;
+      });
+      if (!fallbackEnd) {
+        return false;
+      }
+      if (handler.warn) {
+        const lines = fullHtml.slice(0, fallbackEnd.index).split('\n');
+        handler.warn('Kept everything from line ' + lines.length + ', column ' + (lines[lines.length - 1].length + 1) +
+          ' as written, as browsers end the `' + fallbackEnd.tag + '` element there');
+      }
+      if (handler.ignore) {
+        await handler.ignore(html);
+      }
+      html = '';
+      stack.length = 0;
+      lastTag = '';
+      fallbackEnds = [];
+      return true;
     }
 
     function parseStartTag(input) {
@@ -372,6 +438,19 @@ export class HTMLParser {
           quote: quote || ''
         };
       });
+
+      // Browsers ignore the slash of a start tag here, too
+      if (fallback.has(tagName)) {
+        const lowerTag = tagName.toLowerCase();
+        const pos = fullHtml.length - html.length;
+        fallbackEnds = fallbackEnds.filter(function (end) {
+          return end.index >= pos;
+        });
+        // One of the same name still ahead is at the first end tag after this one, too
+        if (!fallbackEnds.some(function (end) { return end.tag === lowerTag; })) {
+          fallbackEnds.push({ tag: lowerTag, index: findFallbackEnd(lowerTag, pos) });
+        }
+      }
 
       if (!unary) {
         stack.push({ tag: tagName, attrs });
