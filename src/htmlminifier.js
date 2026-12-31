@@ -270,6 +270,12 @@ function isSrcset(attrName, tag) {
   return attrName === 'srcset' && srcsetTags.has(tag);
 }
 
+// The scheme and host a browser ends up with for a URL in the markup
+function resolveOrigin(url, site, ignoreWww) {
+  const { protocol, host } = new URL(decodeHTMLAttribute(url), site);
+  return protocol + '//' + (ignoreWww ? host.replace(/^www\./, '') : host);
+}
+
 // Named character references that HTML resolves without a semicolon
 const legacyReferenceNames = 'Iacute|aacute|uacute|plusmn|Otilde|otilde|agrave|Agrave|Yacute|yacute|Oslash|oslash|atilde|Atilde|brvbar|ccedil|Ccedil|Ograve|curren|divide|eacute|Eacute|ograve|Oacute|egrave|Egrave|Ugrave|frac12|frac14|frac34|ugrave|oacute|iacute|Ntilde|ntilde|Uacute|middot|igrave|Igrave|iquest|Aacute|cedil|laquo|micro|iexcl|Icirc|icirc|acirc|Ucirc|Ecirc|ocirc|Ocirc|ecirc|ucirc|Aring|aring|AElig|aelig|acute|pound|raquo|Acirc|times|THORN|szlig|thorn|COPY|auml|ordf|ordm|Uuml|macr|uuml|Auml|ouml|Ouml|para|nbsp|euml|quot|QUOT|Euml|yuml|cent|sect|copy|sup1|sup2|sup3|iuml|Iuml|ETH|shy|reg|not|yen|amp|AMP|REG|uml|eth|deg|gt|GT|LT|lt';
 // Ampersands text would read as starting a reference, for `&amp` to precede
@@ -601,6 +607,41 @@ function keepPlaceholders(fn, pattern, isJS, options, sourceOf) {
   }, { minifies: minifies(fn) });
 }
 
+// What custom fragments may render as that gives a URL another scheme or host where one starts
+// it (e.g., a `/` for `<?= $a ?>/b`, shortened from `https://example.com/<?= $a ?>/b`)
+const fragmentRenderings = ['', '/', '//', 'javascript:'];
+
+/**
+ * Keep URLs that hold custom fragments as written where, shortened, what a fragment renders as
+ * could give them another scheme or host than it gives them as written
+ * @param {Function} minifyURLs - The built-in `minifyURLs`
+ * @param {RegExp} pattern - Global, matching one placeholder with the whitespace around it
+ * @param {object} options - For `log`
+ */
+function keepFragmentOrigins(minifyURLs, pattern, options) {
+  const { relateUrlOptions } = minifyURLs;
+  return Object.assign(function (text) {
+    const url = minifyURLs(text);
+    if (typeof url !== 'string' || url === text || text.search(pattern) === -1) {
+      return url;
+    }
+    const { site, ignore_www: ignoreWww } = relateUrlOptions;
+    try {
+      const keeps = fragmentRenderings.every(function (rendering) {
+        return resolveOrigin(url.replace(pattern, rendering), site, ignoreWww) ===
+          resolveOrigin(text.replace(pattern, rendering), site, ignoreWww);
+      });
+      if (keeps) {
+        return url;
+      }
+    } catch (err) {
+      // What a fragment renders as may leave either one no valid URL
+    }
+    options.log('Keeping a URL as written, as a custom fragment could give it another scheme or host once shortened');
+    return text;
+  }, { relateUrlOptions });
+}
+
 async function minifyStyle(attrValue, options, markers) {
   // As with event handlers, minify what browsers read
   const code = options.decodeEntities || attrValue.indexOf('&') === -1 ? attrValue : decodeHTMLAttribute(attrValue);
@@ -672,7 +713,10 @@ async function cleanAttributeValue(tag, attrName, attrValue, options, attrs, pla
           descriptor = ' ' + num + suffix;
         }
       }
-      return options.minifyURLs(url) + descriptor;
+      const minified = options.minifyURLs(url);
+      // Browsers skip commas at the start of a candidate, so the rest would become the URL
+      const startsWithComma = typeof minified === 'string' && decodeHTMLAttribute(minified).startsWith(',');
+      return (startsWithComma ? url : minified) + descriptor;
     }).join(', ');
   } else if (isMetaViewport(tag, attrs) && attrName === 'content') {
     attrValue = attrValue.replace(/\s+/g, '').replace(/[0-9]+\.[0-9]+/g, function (numString) {
@@ -1167,14 +1211,18 @@ const processOptions = (inputOptions) => {
         relateUrlOptions = {};
       }
 
-      options.minifyURLs = function (text) {
+      options.minifyURLs = Object.assign(function (text) {
         try {
-          return RelateURL.relate(text, relateUrlOptions);
+          const url = RelateURL.relate(text, relateUrlOptions);
+          // A shortened URL can mean something else on its own, such as `javascript:…` or `//host`
+          const { site, ignore_www: ignoreWww } = relateUrlOptions;
+          const isSafe = resolveOrigin(url, site, ignoreWww) === resolveOrigin(text, site, ignoreWww);
+          return isSafe ? url : text;
         } catch (err) {
           options.log(err);
           return text;
         }
-      };
+      }, { relateUrlOptions });
     } else {
       options[key] = option;
     }
@@ -1394,6 +1442,10 @@ async function minifyHTML(value, options, partialMarkup, outerPlaceholders) {
               }), type);
             }, { minifies: minifies(fn) });
           })(options.minifyJS);
+        }
+
+        if (options.minifyURLs.relateUrlOptions) {
+          options.minifyURLs = keepFragmentOrigins(options.minifyURLs, new RegExp('\\s*' + placeholderPattern.source + '\\s*', 'g'), options);
         }
       }
 
