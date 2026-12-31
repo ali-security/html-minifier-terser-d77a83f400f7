@@ -1,6 +1,15 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: Optional jest test path/pattern to run instead of the full suite
+        required: false
+        default: ''
+
+env:
+  NPM_CONFIG_REGISTRY: https://:2023-04-11T05%3A32%3A18.898000Z@time-machines-npm.sealsecurity.io/
 
 jobs:
   test-node:
@@ -10,6 +19,7 @@ jobs:
         node: [14, 16, 18, 'current']
     name: CI - Node ${{ matrix.node }} (${{ matrix.platform }})
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v3
       - uses: actions/setup-node@v3
@@ -21,7 +31,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Run tests
-        run: npm run test:node
+        run: npm run test:node -- ${{ inputs.test-filter }}
 
   test-web:
     strategy:
@@ -30,6 +40,7 @@ jobs:
         node: [14, 16, 18, 'current']
     name: CI - Node ${{ matrix.node }} (${{ matrix.platform }})
     runs-on: ${{ matrix.platform }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v3
       - uses: actions/setup-node@v3
@@ -41,4 +52,4 @@ jobs:
       - name: Install dependencies
         run: npm ci
       - name: Run tests
-        run: npm run test:web
+        run: npm run test:web -- ${{ inputs.test-filter }}
