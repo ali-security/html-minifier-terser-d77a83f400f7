@@ -1,4 +1,5 @@
 import { test, expect } from '@jest/globals';
+import { parse } from 'parse5';
 import { minify } from '../src/htmlminifier';
 
 test('`minifiy` exists', () => {
@@ -2324,9 +2325,9 @@ test('event minification', async () => {
   output = '<div onclick="alert(a+ <?= b ?>)"></div>';
   expect(await minify(input, { minifyJS: true })).toBe(output);
 
+  // Template code stays in the kind of string it was written for, which what it writes may end
   input = '<div onclick="alert(a + \'<?= b ?>\')"></div>';
-  output = '<div onclick=\'alert(a+"<?= b ?>")\'></div>';
-  expect(await minify(input, { minifyJS: true })).toBe(output);
+  expect(await minify(input, { minifyJS: true })).toBe(input);
 });
 
 test('escaping closing script tag', async () => {
@@ -3243,9 +3244,10 @@ test('htmlmin:ignore comments are kept from joining text to a tag', async () => 
   for (const [input, output] of [
     [`<p>a</p>${marker}<b>  c</b>${marker}<i>d</i>`, '<p>a</p><b>  c</b><i>d</i>'],
     [`<a title="b ${marker}c  d${marker}">e</a>`, '<a title="b c  d">e</a>'],
-    // The end tag, which closes no element the parser read, is dropped
-    [`${marker}<a title="b  c${marker} d">e</a>`, '<a title="b  c d">e'],
-    [`<div ${marker}class="a  b"${marker} id="c">d</div>`, '<div class="a  b" id="c">d</div>']
+    // A block that leaves a value open, or whose comments browsers read as part of a tag, is
+    // kept as written with all that follows, which browsers read differently than the parser
+    [`${marker}<a title="b  c${marker} d">e</a>`, `${marker}<a title="b  c${marker} d">e</a>`],
+    [`<div ${marker}class="a  b"${marker} id="c">d</div>`, `<div ${marker}class="a  b"${marker} id="c">d</div>`]
   ]) {
     expect(await minify(input, { collapseWhitespace: true, continueOnParseError: true })).toBe(output);
   }
@@ -4063,4 +4065,150 @@ test('minify Content-Security-Policy', async () => {
 
   input = '<meta http-equiv="content-security-policy" content="default-src \'self\'; img-src https://*;">';
   expect(await minify(input)).toBe(input);
+});
+
+// Template and ignore markers in untrusted text (GHSA-xwg2-h89f-j6f4)
+const untrustedMarkers = (function () {
+  const allOptions = { collapseWhitespace: true, decodeEntities: true, minifyCSS: true, minifyJS: true, processScripts: ['text/html'], removeAttributeQuotes: true, removeComments: true, sortAttributes: true };
+  const optionSets = [{}, { continueOnParseError: true }, { decodeEntities: true }, { quoteCharacter: '\'' }, { removeAttributeQuotes: true }, { removeTagWhitespace: true }, { minifyJS: true }, allOptions];
+  const pairs = [['<%', '%>'], ['<? ', '?>'], ['<!-- htmlmin:ignore -->', '<!-- htmlmin:ignore -->']];
+
+  function countHandlers(html) {
+    let count = 0;
+    const visit = node => {
+      for (const attr of node.attrs || []) {
+        if (attr.name === 'onerror') count++;
+        if (attr.name === 'srcdoc') visit(parse(attr.value));
+      }
+      for (const child of node.childNodes || []) visit(child);
+    };
+    visit(parse(html));
+    return count;
+  }
+
+  async function assertInert(build) {
+    for (const [open, close] of pairs) {
+      const input = build(open, close);
+      expect(countHandlers(input)).toBe(0);
+      for (const options of optionSets) {
+        let output;
+        try {
+          output = await minify(input, { ...options });
+        } catch (error) {
+          // Markup the parser can't read is no output at all
+          expect(error.message).toMatch(/^Parse Error/);
+          continue;
+        }
+        expect([JSON.stringify(options), countHandlers(output)]).toEqual([JSON.stringify(options), 0]);
+      }
+    }
+  }
+
+  return { assertInert, countHandlers };
+})();
+
+const markerPayload = '<img src=x onerror=alert(1)>';
+
+test('Keeps text inert whose markers pair up across elements', async () => {
+  await untrustedMarkers.assertInert((open, close) => `<!DOCTYPE html><meta name="description" content="hi ${open}"><script>user={"bio":"${close}\\" a='${open}"}</script>` +
+    `<img src="/p.jpg" alt="${close}' a='${open}"><script type="application/ld+json">{"name":"${close}' b='\\">${markerPayload}'>"}</script>`);
+  // From text into a value
+  await untrustedMarkers.assertInert((open, close) => `<p>${open}</p><img alt="${close}${markerPayload}">`);
+  // Into an element that holds no markup, which a value then ends
+  await untrustedMarkers.assertInert((open, close) => `<p>${open}<noscript>${close}</p><p title="&lt;/noscript&gt;${markerPayload.replace(/</g, '&lt;')}">a</p>`);
+});
+
+test('Keeps text inert whose markers pair up within a tag', async () => {
+  await untrustedMarkers.assertInert((open, close) => `<p title="${open}" lang='${close}" title="' class="' ${close}${markerPayload}">a</p>`);
+});
+
+test('Keeps text inert whose markers pair up within a value', async () => {
+  await untrustedMarkers.assertInert((open, close) => `<p title="${open} '>${markerPayload} ${close}">a</p>`);
+  await untrustedMarkers.assertInert((open, close) => `<p title="${open} '>${markerPayload} ${close}&quot;">a</p>`);
+});
+
+test('Keeps text inert whose markers pair up within an unquoted value', async () => {
+  await untrustedMarkers.assertInert((open, close) => `<p title=${open}"onerror=alert(1)${close}>a</p>`);
+  await untrustedMarkers.assertInert((open, close) => `<p title=${open}"'onerror=alert(1)${close} class=b>a</p>`);
+  await untrustedMarkers.assertInert((open, close) => `<p title=${open}'"onerror=alert(1)'${close}>a</p>`);
+});
+
+test('Keeps text inert whose markers pair up after what already is kept as written', async () => {
+  const marker = '<!-- htmlmin:ignore -->';
+  const input = `<div ${marker}class="a"${marker}>a</div><p title=${marker}'"onerror=alert(1)'onerror=alert(1) ${marker}>b</p>`;
+  expect(untrustedMarkers.countHandlers(input)).toBe(0);
+  const output = await minify(input, { continueOnParseError: true });
+  expect(untrustedMarkers.countHandlers(output)).toBe(0);
+  // `htmlmin:ignore` comments browsers read as part of a tag stay
+  const img = `<img ${marker}onerror=alert(1) src=x${marker}>`;
+  expect(await minify(img, { continueOnParseError: true })).toBe(img);
+});
+
+test('Keeps text inert whose markers pair up within SVG', async () => {
+  await untrustedMarkers.assertInert((open, close) => `<svg><path class='${open} "onerror=alert(1) ${close}' d="M0 0"/></svg>`);
+  await untrustedMarkers.assertInert((open, close) => `<svg><path class=${open}"onerror=alert(1)${close} d="M0 0"/></svg>`);
+});
+
+test('Keeps text inert whose markers pair up across the end of raw text and comments', async () => {
+  await untrustedMarkers.assertInert((open, close) => `<script>a="${open}"</script><p title="${close}</script>${markerPayload}">a</p>`);
+  await untrustedMarkers.assertInert((open, close) => `<style>a{content:"${open}"}</style><p title="${close}</style>${markerPayload}">a</p>`);
+  await untrustedMarkers.assertInert((open, close) => `<!-- ${open} --><p title="${close}-->${markerPayload}">a</p>`);
+});
+
+test('Keeps text inert whose markers pair up in nested documents', async () => {
+  const inner = (open, close) => `<p title='${open}' class='b' title='${close}' title='>${markerPayload}'>a</p><p title='${open}'>a</p><p title='${close}' a='>${markerPayload}'>a</p>`;
+  await untrustedMarkers.assertInert((open, close) => `<iframe srcdoc="${inner(open, close)}"></iframe>`);
+  await untrustedMarkers.assertInert((open, close) => `<script type="text/html">${inner(open, close)}</script>`);
+});
+
+test('Keeps text inert whose markers pair up across strings in scripts', async () => {
+  // Minified, the first string would take double quotes, which template code then ends
+  const input = '<script>a=\'<%"+alert(1)+"\'; b=\'%>\\\'; c=1//\'</script>';
+  expect(await minify(input, { minifyJS: true })).toBe(input);
+  const ignored = '<script>a=\'<!-- htmlmin:ignore -->"+alert(1)+"<!-- htmlmin:ignore -->\\\'\'</script>';
+  // Kept in single quotes, the block stays in the string
+  expect(await minify(ignored, { minifyJS: { format: { inline_script: false } } })).toBe('<script>a=\'"+alert(1)+"\\\'\'</script>');
+});
+
+test('Keeps everything as written from where browsers read the markup differently, reporting it', async () => {
+  const messages = [];
+  const input = '<p  class="a">a</p><p  title="<%">b</p><p  title="%>">c</p>';
+  expect(await minify(input, { log: message => messages.push(message) })).toBe('<p class="a">a</p><p  title="<%">b</p><p  title="%>">c</p>');
+  expect(messages.some(message => /line 1, column 20 as written/.test(message))).toBe(true);
+});
+
+test('Minifies around template code that holds the quotes of its value', async () => {
+  const options = { collapseWhitespace: true, removeAttributeQuotes: true };
+  expect(await minify('<ul> <li  class="a"> <a  href="<%= url("a") %>"  class="b">a</a> </li> </ul> <p  class="c">b</p>', options))
+    .toBe('<ul><li class=a><a  href="<%= url("a") %>"  class="b">a</a></li></ul><p class=c>b</p>');
+  expect(await minify('<a href="<?= $a["b"]->c ?>">a</a> <p  class="c">b</p>', options))
+    .toBe('<a href="<?= $a["b"]->c ?>">a</a><p class=c>b</p>');
+  expect(await minify('<a  title="<%= t(\'a\') %>"  class="b">a</a>', options)).toBe('<a title="<%= t(\'a\') %>" class=b>a</a>');
+});
+
+test('Keeps SVG tags as written whose template code holds the quotes of its value', async () => {
+  const path = '<path class="<%= url("a") %>" d="M0 0"/>';
+  expect(await minify(`<svg>${path}</svg>`)).toBe(`<svg>${path}</svg>`);
+  // No slash is added that would become part of an unquoted value
+  const html = '<svg><foreignObject><img alt="<%= t("a") %>" class=b></foreignObject></svg>';
+  expect(await minify(html)).toBe(html);
+});
+
+test('Keeps template code as written in SVG scripts that hold encoded markup', async () => {
+  const input = '<svg><script type="text/html">&lt;p  class="a"><%= x %></script></svg>';
+  expect(await minify(input, { processScripts: ['text/html'] })).toBe(input);
+});
+
+test('Keeps the slash of tags kept as written', async () => {
+  // A slash closes the `div` here, so its end tag closes nothing and is dropped
+  expect(await minify('<div class="<%= t("a") %>" />a</div>')).toBe('<div class="<%= t("a") %>" />a');
+  const input = '<br class="<%= t("a") %>" />';
+  expect(await minify(input)).toBe(input);
+});
+
+test('Keeps template code protected in scripts and style sheets that `processScripts` does not cover', async () => {
+  const options = { minifyCSS: true, minifyJS: true, processScripts: ['text/html'] };
+  for (const input of ['<script>var a=\'<%= x %>\';</script>', '<style>a{content:\'<%= x %>\'}</style>']) {
+    expect(await minify(input, options)).toBe(input);
+  }
 });

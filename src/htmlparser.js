@@ -144,6 +144,90 @@ function matchEndTag(input) {
   return { name: open[1], end: findTagEnd(input, open[0].length) };
 }
 
+// Markup browsers read past the start of text: a tag, comment, or the like
+const reMarkupWithin = /<(?:\/|!|\?|[a-z])/i;
+
+// Elements whose content browsers read up to their end tag, as no markup
+const rawTextElements = new Set(['iframe', 'noembed', 'noframes', 'noscript', 'plaintext', 'script', 'style', 'textarea', 'title', 'xmp']);
+
+/**
+ * @param {string} text - Starting with `<!--`
+ * @returns {number} Where the comment browsers read there ends, or -1 where it never does
+ */
+function findCommentEnd(text) {
+  // `<!-->` and `<!--->` end right away
+  if (text.charAt(4) === '>') {
+    return 5;
+  }
+  if (text.startsWith('->', 4)) {
+    return 6;
+  }
+  const match = /--!?>/.exec(text.slice(4));
+  return match ? 4 + match.index + match[0].length : -1;
+}
+
+/**
+ * @param {string} text - Starting with the `<` of a start or end tag
+ * @returns {number} The position of the `>` browsers end that tag at, or -1 where none does
+ */
+function findTagClose(text) {
+  const endTagMatch = matchEndTag(text);
+  if (endTagMatch) {
+    return endTagMatch.end;
+  }
+  const start = text.match(startTagOpen);
+  return start ? findTagEnd(text, start[0].length) : -1;
+}
+
+/**
+ * @param {string} text
+ * @param {number} pos - Where markup starts
+ * @returns {number} Where what browsers read from there ends (for an element whose content is no
+ *   markup, with that content and its end tag), or -1 where it never does
+ */
+function findMarkupEnd(text, pos) {
+  const rest = text.slice(pos);
+  if (rest.startsWith('<!--')) {
+    const end = findCommentEnd(rest);
+    return end === -1 ? -1 : pos + end;
+  }
+  // Bogus comments, which end at the next `>`
+  if (/^<(?:[!?]|\/(?![a-z]))/i.test(rest)) {
+    const end = rest.indexOf('>', 2);
+    return end === -1 ? -1 : pos + end + 1;
+  }
+  const start = rest.match(startTagOpen);
+  const close = findTagClose(rest);
+  if (close === -1 || !start) {
+    return close === -1 ? -1 : pos + close + 1;
+  }
+  const tag = start[1].toLowerCase();
+  if (!rawTextElements.has(tag)) {
+    return pos + close + 1;
+  }
+  const rawText = tag === 'plaintext' ? null : findRawTextEnd(rest.slice(close + 1), tag);
+  return rawText && rawText.length !== -1 ? pos + close + 1 + rawText.length : -1;
+}
+
+/**
+ * Whether browsers, reading text where they read markup, end up within a tag, comment, or the
+ * content of an element that is no markup (where text a template or `htmlmin:ignore` block
+ * holds opens it, they read what follows differently than the parser does)
+ * @param {string} text
+ */
+function leavesMarkupOpen(text) {
+  let pos = text.search(reMarkupWithin);
+  while (pos !== -1) {
+    const end = findMarkupEnd(text, pos);
+    if (end === -1) {
+      return true;
+    }
+    const next = text.slice(end).search(reMarkupWithin);
+    pos = next === -1 ? -1 : end + next;
+  }
+  return false;
+}
+
 let IS_REGEX_CAPTURING_BROKEN = false;
 'x'.replace(/x(.)?/g, function (m, g) {
   IS_REGEX_CAPTURING_BROKEN = g === '';
@@ -228,7 +312,7 @@ export class HTMLParser {
             const commentEnd = html.indexOf('-->');
 
             if (commentEnd >= 0) {
-              if (await keepsRest(commentEnd + 3)) {
+              if (await keepsRest(commentEnd + 3) || await keepsApartComment(commentEnd + 3)) {
                 continue;
               }
               if (handler.comment) {
@@ -245,7 +329,7 @@ export class HTMLParser {
             const conditionalEnd = html.indexOf(']>');
 
             if (conditionalEnd >= 0) {
-              if (await keepsRest(conditionalEnd + 2)) {
+              if (await keepsRest(conditionalEnd + 2) || await keepsApartMarkup(conditionalEnd + 2)) {
                 continue;
               }
               if (handler.comment) {
@@ -260,7 +344,7 @@ export class HTMLParser {
           // Doctype:
           const doctypeMatch = html.match(doctype);
           if (doctypeMatch) {
-            if (await keepsRest(doctypeMatch[0].length)) {
+            if (await keepsRest(doctypeMatch[0].length) || await keepsApartMarkup(doctypeMatch[0].length)) {
               continue;
             }
             if (handler.doctype) {
@@ -282,7 +366,7 @@ export class HTMLParser {
             }
             const endTagLength = endTagMatch.end + 1;
             // Unless it is the end tag browsers go by itself
-            if (await keepsRest(endTagLength, 1)) {
+            if (await keepsRest(endTagLength, 1) || await keepsApartMarkup(endTagLength)) {
               continue;
             }
             const endTagText = html.substring(0, endTagLength);
@@ -295,12 +379,17 @@ export class HTMLParser {
           // Start tag:
           const startTagMatch = parseStartTag(html);
           if (startTagMatch) {
-            if (await keepsRest(html.length - startTagMatch.rest.length)) {
+            if (await keepsRest(html.length - startTagMatch.rest.length) || await keepsApartTag(startTagMatch)) {
               continue;
             }
             html = startTagMatch.rest;
             await handleStartTag(startTagMatch);
             prevTag = startTagMatch.tagName.toLowerCase();
+            continue;
+          }
+
+          // A placeholder may hold the end browsers give the tag here
+          if (await hidesTagEnd()) {
             continue;
           }
 
@@ -312,7 +401,7 @@ export class HTMLParser {
             if (/^<(?:!(?!--|\[|doctype)|\/[^a-zA-Z])/i.test(html)) {
               const bogusEnd = html.indexOf('>', 2);
               const bogusLength = bogusEnd === -1 ? html.length : bogusEnd + 1;
-              if (await keepsRest(bogusLength)) {
+              if (await keepsRest(bogusLength) || await keepsApartMarkup(bogusLength)) {
                 continue;
               }
               if (html.substring(0, bogusLength) !== '</>') {
@@ -339,7 +428,8 @@ export class HTMLParser {
           }
         }
 
-        if (await keepsRest(textEnd >= 0 ? textEnd : html.length)) {
+        if (await keepsRest(textEnd >= 0 ? textEnd : html.length) ||
+          await keepsApartText(textEnd >= 0 ? html.substring(0, textEnd) : html)) {
           continue;
         }
         let text;
@@ -381,6 +471,16 @@ export class HTMLParser {
         if (rawText && rawText.length === -1) {
           warnUnclosed(rawText.content.length);
           await keepRest();
+          continue;
+        }
+        // Where a placeholder holds an end tag of the element, or hides the one the parser ends
+        // it at, browsers end it elsewhere
+        const rawSources = sourcesOf(rawText ? html.slice(0, rawText.length) : html);
+        if (rawSources && rawSources.some(function (source) {
+          const end = findRawTextEnd(source, stackedTag);
+          return rawText ? !end || end.length !== source.length : end !== null;
+        })) {
+          await keepsApart();
           continue;
         }
 
@@ -427,12 +527,119 @@ export class HTMLParser {
     // Keeps the rest of the input as written, without end tags for what is open
     async function keepRest() {
       if (handler.ignore) {
-        await handler.ignore(html);
+        // With what custom fragment and `htmlmin:ignore` placeholders stand for as written, as
+        // browsers read that with the markup around it
+        await handler.ignore(handler.toSource ? handler.toSource(html) : html);
       }
       html = '';
       stack.length = 0;
       lastTag = '';
       fallbackEnds = [];
+    }
+
+    // What text holding placeholders stands for, as written and as written out (without the
+    // comments around `htmlmin:ignore` blocks), or `null` where it holds none
+    function sourcesOf(text) {
+      if (!handler.toSource) {
+        return null;
+      }
+      const source = handler.toSource(text);
+      return source === text ? null : [source, handler.toOutput ? handler.toOutput(text) : source];
+    }
+
+    // A custom fragment or `htmlmin:ignore` block may start in one value or text and end in
+    // another (as when untrusted text holds the delimiters), so that browsers read the markup
+    // after it differently than the parser does, and only the source is safe to write
+    async function keepsApart() {
+      if (handler.warn) {
+        handler.warn('Kept everything from ' + getPosition(fullHtml.length - html.length) +
+          ' as written, as a custom fragment or `htmlmin:ignore` block there spans other markup');
+      }
+      await keepRest();
+      return true;
+    }
+
+    // Whether a placeholder in a value stands for text with the quote that ends the value, or,
+    // as quoting the value could then end it early, with any quote where the value is unquoted
+    // (or a `>`, where browsers end the tag)
+    function holdsQuote(attr) {
+      for (let i = 1; i < attr.length; i++) {
+        const value = attr[i];
+        const sources = value ? sourcesOf(value) : null;
+        if (!sources) {
+          continue;
+        }
+        const before = attr[0].slice(0, attr[0].lastIndexOf(value)).trimEnd();
+        const quote = before.charAt(before.length - 1);
+        if (sources.some(function (source) {
+          return quote === '"' || quote === '\'' ? source.indexOf(quote) !== -1 : quote === '=' && /["'>]/.test(source);
+        })) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    // A start tag with such a placeholder stays as written where browsers end it where the parser
+    // does, or before only text; elsewhere, so does everything from there on
+    async function keepsApartTag(match) {
+      if (!handler.toSource || !match.attrs.some(holdsQuote)) {
+        return false;
+      }
+      const length = html.length - match.rest.length;
+      const sources = sourcesOf(html.slice(0, length));
+      const keepsTag = sources.every(function (source) {
+        const close = findTagEnd(source, 1 + match.tagName.length);
+        return close === source.length - 1 ||
+          (close !== -1 && !special.has(match.tagName) && source.slice(close + 1).search(reMarkupWithin) === -1);
+      });
+      if (!keepsTag) {
+        return keepsApart();
+      }
+      // All between name and end, the slash included
+      match.written = handler.toSource(html.slice(1 + match.tagName.length, length - 1));
+      return false;
+    }
+
+    // Whether a placeholder hides the end browsers give the tag at the start of the rest
+    async function hidesTagEnd() {
+      const sources = /^<\/?[a-z]/i.test(html) ? sourcesOf(html) : null;
+      if (sources && sources.some(function (source) {
+        const close = findTagClose(source);
+        return close !== -1 && !html.startsWith(source.slice(0, close + 1));
+      })) {
+        return keepsApart();
+      }
+      return false;
+    }
+
+    // For a comment, doctype, end tag, or the like, which browsers end elsewhere
+    async function keepsApartMarkup(length) {
+      const sources = sourcesOf(html.slice(0, length));
+      if (sources && sources.some(function (source) {
+        return findMarkupEnd(source, 0) !== source.length;
+      })) {
+        return keepsApart();
+      }
+      return false;
+    }
+
+    async function keepsApartComment(length) {
+      // Without the `<`, as an `htmlmin:ignore` placeholder is a comment itself…
+      const sources = sourcesOf(html.slice(1, length));
+      if (sources) {
+        return keepsApartMarkup(length);
+      }
+      // …which may leave markup open
+      return keepsApartText(html.slice(0, length));
+    }
+
+    async function keepsApartText(text) {
+      const sources = sourcesOf(text);
+      if (sources && sources.some(leavesMarkupOpen)) {
+        return keepsApart();
+      }
+      return false;
     }
 
     // Browsers drop an end tag that is never closed with all that follows
@@ -602,7 +809,7 @@ export class HTMLParser {
       }
 
       if (handler.start) {
-        await handler.start(tagName, attrs, unary, unarySlash);
+        await handler.start(tagName, attrs, unary, unarySlash, false, match.written);
       }
     }
 
